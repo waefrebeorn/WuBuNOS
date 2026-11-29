@@ -16,6 +16,7 @@
 #include "holyd_lexer.h"
 #include "holyd_parser.h"
 #include "holyd_codegen.h"
+#include "wubu_preproc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,11 @@ int main(int argc, char **argv) {
     }
     char *src = read_file(argv[1]);
     if (!src) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
+
+    /* HolyC's preprocessor is fused into the lexer, so #define/#include must be
+     * resolved before lexing -- without this, every kernel source fails at the
+     * first '#' and the "compile a real kernel file" path never runs. */
+    { char *pp = wubu_preprocess(src); if (pp) { free(src); src = pp; } }
 
     HDLexer lex;
     hd_lex_init(&lex, src);

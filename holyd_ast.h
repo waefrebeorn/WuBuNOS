@@ -15,7 +15,8 @@ struct HDASTNode {
     HDASTNode *child;          /* For unary/ternary/return/expr_stmt */
     HDASTNode *left;           /* For binary */
     HDASTNode *right;          /* For binary */
-    HDASTNode *cond;           /* For if/while/for/ternary */
+    HDASTNode *cond;           /* For if/while/for/ternary; case value */
+    HDASTNode *case_hi;        /* For a HolyC range case: case LO...HI */
     HDASTNode *then_branch;    /* For if */
     HDASTNode *else_branch;    /* For if */
     HDASTNode *init_expr;      /* For for */

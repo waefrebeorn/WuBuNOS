@@ -244,8 +244,12 @@ static HDTokenType hd_scan_number(HDLexer *lex) {
             buf[i++] = hd_advance(lex);
         } else if (!is_hex && !is_bin && isdigit((unsigned char)c)) {
             buf[i++] = hd_advance(lex);
-        } else if (!is_hex && !is_bin && c == '.' && !is_float) {
-            /* Decimal point → floating point literal */
+        } else if (!is_hex && !is_bin && c == '.' && !is_float
+                   && lex->src[lex->pos + 1] != '.') {
+            /* Decimal point -> floating point literal. Two dots in a row are
+             * NOT a fraction: `case 0...7:` is the HolyC range case, and eating
+             * the first dot as `0.` left the parser staring at `..7` and
+             * hanging in recovery (3 of TempleOS's 475 .HC files). */
             is_float = true;
             buf[i++] = hd_advance(lex);
             /* Accept trailing digits after the dot */

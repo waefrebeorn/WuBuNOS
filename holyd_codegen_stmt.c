@@ -723,15 +723,38 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
              *   gen case value -> rax; mov rdi, rax; mov rax,[rsp]; cmp rdi,rax
              * The case value may be a full expression (clobbers rax), so we
              * move it to rdi BEFORE reloading the switch value into rax. */
+            /* `case LO...HI:` (HolyC range case) dispatches to `value in
+             * [LO,HI]` instead of equality: skip when below LO or above HI,
+             * else jump to the body. The hit jump goes into the same patch
+             * array as the equality jumps; disp_is_jmp says which kind each
+             * slot is so the patch pass can tell (both are rel32 to the body). */
+            int disp_is_jmp[64];
             for (int i = 0; i < n_cases; i++) {
                 HDASTNode *c = body->stmts[i];
                 if (c->kind == HD_AST_CASE && c->cond) {
-                    gen_expr(gen, c->cond);     /* rax = case value */
-                    emit_mov_rdi_rax(gen);      /* rdi = case value */
-                    emit_mov_rax_mem_rsp(gen);  /* rax = switch value */
-                    emit_cmp_rax_rdi(gen);      /* cmp rdi, rax (equality) */
-                    size_t je = emit_jcc_placeholder(gen, CC_E);
-                    if (n_je < 64) je_patches[n_je++] = je;
+                    if (c->case_hi) {
+                        size_t skips[2]; int ns = 0;
+                        gen_expr(gen, c->cond);      /* rax = LO */
+                        emit_mov_rdi_rax(gen);
+                        emit_mov_rax_mem_rsp(gen);
+                        emit_cmp_rax_rdi(gen);
+                        if (ns < 2) skips[ns++] = emit_jcc_placeholder(gen, CC_L);
+                        gen_expr(gen, c->case_hi);   /* rax = HI */
+                        emit_mov_rdi_rax(gen);
+                        emit_mov_rax_mem_rsp(gen);
+                        emit_cmp_rax_rdi(gen);
+                        if (ns < 2) skips[ns++] = emit_jcc_placeholder(gen, CC_NLE);
+                        size_t hit = emit_jmp_placeholder(gen);
+                        for (int k = 0; k < ns; k++) patch_rel32(gen, skips[k], gen->code_size);
+                        if (n_je < 64) { disp_is_jmp[n_je] = 1; je_patches[n_je++] = hit; }
+                    } else {
+                        gen_expr(gen, c->cond);     /* rax = case value */
+                        emit_mov_rdi_rax(gen);      /* rdi = case value */
+                        emit_mov_rax_mem_rsp(gen);  /* rax = switch value */
+                        emit_cmp_rax_rdi(gen);      /* cmp rdi, rax (equality) */
+                        size_t je = emit_jcc_placeholder(gen, CC_E);
+                        if (n_je < 64) { disp_is_jmp[n_je] = 0; je_patches[n_je++] = je; }
+                    }
                 }
             }
 

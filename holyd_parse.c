@@ -99,7 +99,12 @@ static HDTokenType peek(HDParser *p) {
                 p->lex->tok.text, p->lex->line, p->lex->col,
                 __builtin_return_address(0));
         fflush(stderr);
-        exit(9);
+        /* Not exit(): a corpus run must survive one unparseable file and report
+         * it. Failing the file also keeps the diagnostic attached to a name. */
+        p->has_error = true;
+        p->fatal_error = true;
+        p->lex->has_error = true;   /* stops hd_parse_compilation_unit's loop */
+        return HD_TOK_EOF;
     }
     return p->lex->tok.type;
 }
@@ -1509,6 +1514,15 @@ static HDASTNode *parse_assign(HDParser *p) {
     HDASTNode *n = pnew(p, assign_kind);
     n->left = left;
     n->right = parse_assign(p);
+    /* The RHS sub-parse returns NULL for an unrecoverable token (an
+     * "Unexpected character" from the lexer, say). Dereferencing it here is a
+     * SIGSEGV on real kernel sources -- 9 of TempleOS's 475 .HC files crashed
+     * the parser exactly this way. */
+    if (!n->right) {
+        p->has_error = true;
+        parse_error(p, "expected expression after assignment");
+        return NULL;
+    }
     /* Inherit LHS type for compound assignment type conversion */
     n->type = left->type;
     return n;
@@ -1524,9 +1538,10 @@ static HDASTNode *parse_expr(HDParser *p) {
 
 static HDASTNode *parse_comma(HDParser *p) {
     HDASTNode *left = parse_assign(p);
-    while (peek(p) == HD_TOK_COMMA) {
+    while (left && peek(p) == HD_TOK_COMMA) {
         advance(p);
         HDASTNode *right = parse_assign(p);
+        if (!right) { p->has_error = true; break; }   /* NULL RHS: do not deref */
         HDASTNode *n = pnew(p, HD_AST_COMMA);
         n->left = left;
         n->right = right;
@@ -1664,6 +1679,14 @@ static HDASTNode *parse_stmt(HDParser *p) {
             if (match(p, HD_KW_CASE)) {
                 current = pnew(p, HD_AST_CASE);
                 current->cond = parse_expr(p);
+                /* HolyC range case: `case 0...7:` means LO <= value <= HI.
+                 * C has no such form, and without this the parser saw `0`,
+                 * failed to find ':', and hung in recovery -- 3 of TempleOS's
+                 * 475 .HC files hung the compiler on exactly this line. */
+                if (peek(p) == HD_TOK_ELLIPSIS) {
+                    advance(p);
+                    current->case_hi = parse_expr(p);
+                }
                 expect(p, HD_TOK_COLON);
                 current->body = pnew(p, HD_AST_BLOCK);
                 hd_ast_add_stmt(body, current);
@@ -2768,6 +2791,9 @@ HDASTNode *hd_parse_compilation_unit(HDParser *p) {
      * keep parsing, so N independent syntax errors yield N diagnostics. */
     long guard = 0;
     while (peek(p) != HD_TOK_EOF) {
+        /* A lexer error (bad byte, unterminated literal) leaves the token
+         * stream pinned at EOF; continuing just cascades NULL sub-parses. */
+        if (p->lex->has_error) break;
         if (++guard > 20000) {
             fprintf(stderr, "[parse-loop] stalled at pos=%zu tok=%d line=%d\n",
                     (size_t)p->lex->pos, (int)peek(p), p->lex->line);

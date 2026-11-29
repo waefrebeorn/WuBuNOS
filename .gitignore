@@ -68,6 +68,8 @@ holyd_mir_eval_dbg2.c
 # Vendored WuBuOS source slice (scripts/fetch_os_sources.sh); the canonical
 # copy is the WuBuOS repository, this is only what the host build compiles.
 externals/wubuos/
+# HolyC corpus (scripts/fetch_templeos_corpus.sh): public-domain TempleOS .HC files
+externals/templeos/
 test_gauntlet/depot/writing-c-compiler/upstream/
 test_gauntlet/depot/incremental/upstream/
 test_gauntlet/depot/8cc/upstream/

@@ -144,6 +144,16 @@ gauntlet_v3: test_gauntlet_v3.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out
 
 # ---- Run targets ----
 
+# HolyC conformance: parse every .HC in TempleOS's own (public-domain) source
+# tree. Needs the corpus: ./scripts/fetch_templeos_corpus.sh
+holyc:
+	python3 tools/holyc_suite.py
+
+holyd_parse_files: tools/holyd_parse_files.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_semantic.c wubu_preproc.c
+	$(CC) -O1 -std=c11 -D_POSIX_C_SOURCE=200809L -DWUBU_HOSTED -include wubu_gnu_compat.h \
+	  -I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime \
+	  -o $@ tools/holyd_parse_files.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_semantic.c wubu_preproc.c
+
 test: test_isa_driver test_sse2_dadd test_softfloat test_peephole test_elf_cubin test_mir_float test_fuzz_diff test_tgemm test_gap_audit test_selfhost_battery test_lexer_suffix test_backend_consistency
 	@echo "=== ISA Driver Test ==="
 	./test_isa_driver
