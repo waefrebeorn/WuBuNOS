@@ -77,6 +77,7 @@ struct HDASTNode {
 /* AST utilities */
 HDASTNode *hd_ast_new(HDASTKind kind);
 void hd_ast_free(HDASTNode *node);
+HDASTNode *hd_ast_clone(const HDASTNode *node);   /* deep copy; needed by chained comparisons */
 void hd_ast_add_stmt(HDASTNode *block, HDASTNode *stmt);
 void hd_ast_add_arg(HDASTNode *call, HDASTNode *arg);
 void hd_ast_add_param(HDASTNode *func, HDASTNode *param, const char *name, HDType *type);

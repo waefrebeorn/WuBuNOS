@@ -16,19 +16,26 @@ Gate: `make holyc` (`tools/holyc_suite.py`), which builds
 `tools/holyd_parse_files.c` from the same sources the compiler ships and parses
 every `.HC` after `wubu_preprocess()`.
 
+A second gate, `make holyc-exec` (`tools/holyc_exec_suite.py`), compiles each
+fixture in-process through `tools/holyd_run.c` and asserts the **value** it
+computes. Parsing is not semantics: every file in the corpus parsed while
+`4<3<2` still returned 1.
+
 ```bash
 ./scripts/fetch_templeos_corpus.sh     # shallow + sparse clone, .HC only, gitignored
 make holyc
+make holyc-exec
 python3 tools/holyc_suite.py Kernel Compiler   # a subtree only
 ```
 
-## Score
+## Scores
 
 Conditions: Windows 11, gcc 16.1.0 (MinGW/UCRT), `-O1`, per-file 60 s timeout,
 corpus at `externals/templeos`, measured 2026-11-29.
 
 ```
-parse: 447/449 code files (26 doctext files excluded, 2 syntax failures)
+make holyc       parse: 447/449 code files (26 doctext files excluded, 2 syntax failures)
+make holyc-exec  semantics: 34/34 fixtures
 ```
 
 Parse fidelity only. `.HC` files have no `main()` — HolyC runs top-level
@@ -71,6 +78,25 @@ is excluded from the Lua score.
 4. **A stuck parse killed the whole run.** `peek()`'s liveness probe called
    `exit(9)`; it now marks the file failed and returns EOF, so a corpus run
    survives and the diagnostic keeps a file name attached.
+5. **`a<b<c` was C's, not HolyC's — silently wrong.** HolyC.DD: "Allows
+   `5<i<j+1<20` instead of `5<i && i<j+1 && j+1<20`". holyd evaluated
+   left-associatively, so `4<3<2` gave **1** (C's `(4<3)<2`) where HolyC says
+   **0**. `parse_cmp` now folds a run of relational operators into
+   `cmp(a,op,b) && cmp(b,op2,c) && ...`, cloning the shared middle operand
+   (`hd_ast_clone`) so `hd_ast_free` cannot double-free it. Every kernel guard
+   written as `0 <= i < n` was affected. Found by the exec suite, not by parsing.
+6. **No Windows build of the JIT shim, hence no HolyC runtime gate at all.**
+   `tools/std_jit_stub.c` was POSIX-only (`mmap`), and the OS `jit.c` needs
+   `sysconf`/`RTLD_NOW`, so `holyd_emit_elf` could not even link here. The stub
+   now allocates `PAGE_EXECUTE_READWRITE` with `VirtualAlloc`.
+7. **The ELF export does not produce a standalone binary.** `holyd_emit_elf`
+   patches an inter-function call to `movabs $0x1f32cc80000` — the address the
+   JIT handed out *inside the compiling process*. A dumped `.elf` therefore runs
+   only in the process that produced it, and `holyd_elf_run` crashes for any
+   program with more than one function (SIGSEGV at 0xC0000005; `main` alone
+   works). `hd_compile_func` returns NULL for `main`, so the only in-process
+   entry point is `hd_eval`. **This is why the exec suite drives `hd_eval`.**
+   Fixing it means rewriting call rel32s against the image base at dump time.
 
 ## Remaining two, with the construct identified
 
@@ -92,11 +118,16 @@ correct".
 
 ## Ranked next steps
 
-1. **Win32 exec-alloc shim** — unblocks the ELF emit path, a runtime gate for
-   HolyC codegen, and the two blocked compiler suites.
+1. **Relocate the ELF export.** Inter-function calls are absolute JIT addresses,
+   so `holyd_emit_elf` output is not a runnable artifact off this process. The
+   rewrite is mechanical — the emitter already knows each function's offset and
+   patch list (`hd_fn_image`), so `call` sites can be rebased to image-relative
+   `call rel32` at dump time. This is the remaining blocker for "holyd produces
+   a binary you can run", which is what the parity goal actually requires.
 2. **Postfix casts** (`expr(Type)`) — the last unparseable *language* construct
-   in the corpus; `#exe{}` blocks (18 files) and inline `asm` (39 files) are the
-   next two after it.
-3. **A semantic HolyC fixture set** independent of the corpus: range cases,
-   chained comparisons, default arguments, top-level statements, each with an
-   expected value taken from `HolyC.DD` — the corpus proves syntax, not meaning.
+   in the corpus (`Demo/Lectures/MiniCompiler.HC`); `#exe{}` blocks (18 files)
+   and inline `asm` (39 files) are next.
+3. **`hd_compile_func` returns NULL for `main`** — whole-program compile-and-run
+   is only reachable through `hd_eval` today, which is why the exec suite feeds
+   it blocks rather than functions. Wiring that entry point makes function
+   fixtures (default arguments, recursion, varargs) testable.

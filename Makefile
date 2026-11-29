@@ -149,6 +149,11 @@ gauntlet_v3: test_gauntlet_v3.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out
 holyc:
 	python3 tools/holyc_suite.py
 
+# HolyC semantics: compile each fixture and execute it (hd_eval), asserting the
+# value. Complements `make holyc`, which only proves the corpus parses.
+holyc-exec:
+	python3 tools/holyc_exec_suite.py
+
 holyd_parse_files: tools/holyd_parse_files.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_semantic.c wubu_preproc.c
 	$(CC) -O1 -std=c11 -D_POSIX_C_SOURCE=200809L -DWUBU_HOSTED -include wubu_gnu_compat.h \
 	  -I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime \

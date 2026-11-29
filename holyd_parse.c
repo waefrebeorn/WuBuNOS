@@ -1442,7 +1442,46 @@ static HDASTNode *parse_cast(HDParser *p) {
 }
 static HDASTNode *parse_add(HDParser *p)      { return parse_binop(p, parse_mul, add_ops); }
 static HDASTNode *parse_shift(HDParser *p)    { return parse_binop(p, parse_add, shift_ops); }
-static HDASTNode *parse_cmp(HDParser *p)      { return parse_binop(p, parse_shift, cmp_ops); }
+static HDASTNode *parse_cmp(HDParser *p) {
+    /* HolyC chained comparison: "5<i<j+1<20" means "5<i && i<j+1 && j+1<20"
+     * (HolyC.DD, "Allows 5<i<j+1<20 instead of 5<i && i<j+1 && j+1<20").
+     * C's left-associative reading is a different, silently wrong program:
+     * for i=2, `4<3<2` evaluates (4<3)<2 -> 1 under C but must be 0 here.
+     * The middle operand is cloned because both comparisons own it. */
+    HDASTNode *first = parse_shift(p);
+    if (!first) return NULL;
+
+    HDASTKind kind = 0;
+    for (int i = 0; cmp_ops[i].tok != HD_TOK_EOF; i++)
+        if (peek(p) == cmp_ops[i].tok) { kind = cmp_ops[i].ast; break; }
+    if (!kind) return first;
+
+    HDASTNode *chain = NULL;
+    HDASTNode *prev = first;
+    bool first_link = true;
+    while (kind) {
+        advance(p);
+        HDASTNode *rhs = parse_shift(p);
+        if (!rhs) { p->has_error = true; break; }
+        HDASTNode *cmp = pnew(p, kind);
+        cmp->left = first_link ? prev : hd_ast_clone(prev);
+        cmp->right = rhs;
+        if (!chain) {
+            chain = cmp;
+        } else {
+            HDASTNode *and = pnew(p, HD_AST_AND);
+            and->left = chain;
+            and->right = cmp;
+            chain = and;
+        }
+        first_link = false;
+        prev = rhs;
+        kind = 0;
+        for (int i = 0; cmp_ops[i].tok != HD_TOK_EOF; i++)
+            if (peek(p) == cmp_ops[i].tok) { kind = cmp_ops[i].ast; break; }
+    }
+    return chain ? chain : first;
+}
 static HDASTNode *parse_eq(HDParser *p)       { return parse_binop(p, parse_cmp, eq_ops); }
 static HDASTNode *parse_bitand(HDParser *p)   { return parse_binop(p, parse_eq, bitand_ops); }
 static HDASTNode *parse_bitxor(HDParser *p)   { return parse_binop(p, parse_bitand, bitxor_ops); }

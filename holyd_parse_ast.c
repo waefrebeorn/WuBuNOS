@@ -6,6 +6,7 @@
 
 #include "holyd_parse_internal.h"
 #include <stdio.h>
+#include <string.h>
 
 HDASTNode *hd_ast_new(HDASTKind kind) {
     HDASTNode *n = (HDASTNode *)calloc(1, sizeof(HDASTNode));
@@ -20,6 +21,7 @@ void hd_ast_free(HDASTNode *node) {
     hd_ast_free(node->left);
     hd_ast_free(node->right);
     hd_ast_free(node->cond);
+    hd_ast_free(node->case_hi);
     hd_ast_free(node->then_branch);
     hd_ast_free(node->else_branch);
     hd_ast_free(node->init);
@@ -39,6 +41,54 @@ void hd_ast_free(HDASTNode *node) {
         free(node->args);
     }
     free(node);
+}
+
+/* Deep copy of an AST subtree.
+ *
+ * Chained comparisons (`0 <= i < n`) need the middle operand in two comparison
+ * nodes, and hd_ast_free walks children recursively -- sharing the node would
+ * double-free it. Types are shared: HDType is interned by the parser and every
+ * node already points into the same pool. */
+HDASTNode *hd_ast_clone(const HDASTNode *n) {
+    if (!n) return NULL;
+    HDASTNode *c = (HDASTNode *)malloc(sizeof(HDASTNode));
+    if (!c) return NULL;
+    memcpy(c, n, sizeof(HDASTNode));   /* scalars, arrays, type pointers */
+
+    c->child = hd_ast_clone(n->child);
+    c->left = hd_ast_clone(n->left);
+    c->right = hd_ast_clone(n->right);
+    c->cond = hd_ast_clone(n->cond);
+    c->case_hi = hd_ast_clone(n->case_hi);
+    c->then_branch = hd_ast_clone(n->then_branch);
+    c->else_branch = hd_ast_clone(n->else_branch);
+    c->init_expr = hd_ast_clone(n->init_expr);
+    c->update = hd_ast_clone(n->update);
+    c->body = hd_ast_clone(n->body);
+    c->init = hd_ast_clone(n->init);
+    c->callee = hd_ast_clone(n->callee);
+    c->vla_size_expr = hd_ast_clone(n->vla_size_expr);
+
+    c->stmts = NULL;
+    c->stmts_cap = 0;
+    if (n->stmts && n->n_stmts > 0) {
+        c->stmts = (HDASTNode **)calloc((size_t)n->n_stmts, sizeof(HDASTNode *));
+        c->stmts_cap = n->n_stmts;
+        for (int i = 0; i < n->n_stmts; i++) c->stmts[i] = hd_ast_clone(n->stmts[i]);
+    }
+    c->args = NULL;
+    c->args_cap = 0;
+    if (n->args && n->n_args > 0) {
+        c->args = (HDASTNode **)calloc((size_t)n->n_args, sizeof(HDASTNode *));
+        c->args_cap = n->n_args;
+        for (int i = 0; i < n->n_args; i++) c->args[i] = hd_ast_clone(n->args[i]);
+    }
+    c->params = NULL;
+    if (n->params && n->n_params > 0) {
+        c->params = (HDASTNode **)calloc((size_t)n->n_params, sizeof(HDASTNode *));
+        for (int i = 0; i < n->n_params; i++) c->params[i] = hd_ast_clone(n->params[i]);
+    }
+    return c;
 }
 
 void hd_ast_add_stmt(HDASTNode *block, HDASTNode *stmt) {
