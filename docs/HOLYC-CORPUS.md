@@ -35,7 +35,7 @@ corpus at `externals/templeos`, measured 2026-11-29.
 
 ```
 make holyc       parse: 447/449 code files (26 doctext files excluded, 2 syntax failures)
-make holyc-exec  semantics: 34/34 fixtures
+make holyc-exec  semantics: 42/42 fixtures (34 expressions/blocks + 8 whole programs)
 ```
 
 Parse fidelity only. `.HC` files have no `main()` — HolyC runs top-level
@@ -98,37 +98,44 @@ is excluded from the Lua score.
    entry point is `hd_eval`. **This is why the exec suite drives `hd_eval`.**
    Fixing it means rewriting call rel32s against the image base at dump time.
 
-## Multi-function programs: forward calls fixed, a deeper crash remains
+## Multi-function programs: two defects, both fixed and now gated
 
-`hd_compile_func` pre-registers every function name with `func_ptr == NULL`,
-then appends the real entry once its body is generated. A call to a function
-defined earlier hit the *placeholder* first, found a NULL address, and fell
-through to the "call through a function-pointer variable" path — loading an
-unrelated local and jumping to it. Any multi-function HolyC program therefore
-died with 0xC0000005 (`I64 f(x){return x*2;} I64 main(){return f(21);}`).
+Whole-program compilation (`hd_compile_func`) produced correct-looking tables
+and still failed. Two separate defects:
 
-Fixed in three places:
-- `hd_note_forward_call()` records the call site (imm64 of `mov rax,imm; call
-  rax`) when the name is known but has no address yet; `FUNC_DECL` stamps which
-  function's buffer owns it.
-- `hd_patch_forward_calls()` fills those sites in once every body exists —
-  called from `hd_eval` and `hd_compile_func`.
-- name lookups now prefer an entry that actually has code, instead of the
-  pre-registered placeholder.
+1. **Forward calls fell through to a function-pointer load.** The name table
+   was pre-registered with `func_ptr == NULL`, so a call to an
+   earlier-registered-but-uncompiled name found a NULL address and took the
+   "call through a function-pointer variable" path — loading an unrelated local
+   and jumping to it (`I64 f(x){return x*2;} I64 main(){return f(21);}` →
+   0xC0000005). Now `hd_note_forward_call()` records the call site (`mov
+   rax,imm64=0; call rax`) with the owning function, and
+   `hd_patch_forward_calls()` fills it in once every body has an address. The
+   name list is a separate `pending_fn_names` array: pre-registering empty
+   entries inside `gen->functions` also confused lookups.
+2. **The entry-point name was read after the AST was freed.** `hd_ast_free(ast)`
+   ran before the `strcmp(gen.functions[i].name, target_func->ident)` that picks
+   the function to return — a use-after-free. Under gdb it reported "no function
+   'main'"; without gdb the freed block had been recycled and the process died
+   with 0xC0000005 inside `ucrtbase.dll`, *before any generated code ran*. The
+   name is now copied into a local before the free. This is what made every
+   source with three functions and a non-trivial middle body fail, and why
+   removing the pre-registration appeared to "fix" it: it changed the heap
+   layout, not the bug.
 
-Verified: two- and three-function programs that call earlier-defined functions
-now return correct values (42, 11, 20, 10, 10, 18, 9 across the shapes tested).
+Now gated by execution: 8 whole-program fixtures (`PROGRAMS` in
+`tools/holyc_exec_suite.py`) cover one function, two functions, a forward call,
+three functions, a nested call, recursion (`fib(10) == 55`), a range case inside
+a function, and a chained comparison inside a function. `make holyc-exec`:
+**42/42**.
 
-**Still broken, and it is NOT this change:** programs whose middle function has
-a non-trivial body (e.g. `add3` + `twice` + `main`) still die with a fault
-inside `ucrtbase.dll` while *compiling* — before any generated code runs. The
-same sources crash identically at commit `261564c` (checked by building the
-previous commit in a worktree), so this is a pre-existing heap corruption in the
-multi-function compile path, not a regression from the forward-call work.
-Reproducers: `add3(a,b,c)` + `twice(x)` + `main(){add3(1,2,7)}` crashes;
-`add3` + `unused(x){return x;}` + the same `main` works. Next probe is the
-`gen->functions` save/restore dance in `HD_AST_FUNC_DECL` (it memcpy's the whole
-`HDFunction` array per body) plus the per-function `jit_alloc_exec` copy.
+Harness notes that made this debuggable (all in `tools/holyd_run.c`):
+Win64 refers to save/restore `rdi/rsi/rbx/r12-r15` around the call (holyd emits
+System V code, where those are scratch); a 64 KB scratch frame, because emitted
+bodies open with `sub $0x100` and use the space below RSP; a last-chance
+exception filter naming RIP's module (MinGW has no `__try`) — that is what
+localised the crashes to `ucrtbase` during compilation rather than to generated
+code; and `HOLYD_DEBUG_FUNCS` for the function table plus body dumps.
 
 ## Remaining two, with the construct identified
 

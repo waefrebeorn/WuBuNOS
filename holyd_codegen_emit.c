@@ -80,7 +80,13 @@ int hd_note_forward_call(HDGen *gen, const char *name) {
     if (strcmp(name, gen->current_function) == 0) return 0;   /* self: rel32 path */
     int known = 0;
     for (int i = 0; i < gen->n_functions; i++)
-        if (strcmp(gen->functions[i].name, name) == 0) { known = 1; break; }
+        if (gen->functions[i].func_ptr && strcmp(gen->functions[i].name, name) == 0) {
+            known = 1;          /* has code: the caller encodes it directly */
+            break;
+        }
+    if (!known)
+        for (int i = 0; i < gen->n_pending_fn_names; i++)
+            if (strcmp(gen->pending_fn_names[i], name) == 0) { known = 1; break; }
     if (!known || gen->n_fwd_calls >= 64) return 0;
 
     emit_mov_rax_imm64(gen, 0);

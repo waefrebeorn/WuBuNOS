@@ -440,6 +440,14 @@ struct HDGen {
      * HolyC program crashed at run time. */
     struct { size_t imm_pos; char name[HD_MAX_IDENT_LEN]; int owner; } fwd_calls[64];
     int n_fwd_calls;
+    /* Names of functions declared in the compilation unit but not yet
+     * compiled. Kept OUT of gen->functions on purpose: pre-registering empty
+     * entries there crashed the compiler inside the C runtime for any source
+     * with three functions and a non-trivial middle body (0xC0000005 in
+     * ucrtbase, before any generated code ran). This list exists only so a
+     * forward call can be recognised as "a function, address pending". */
+    char pending_fn_names[HD_MAX_FUNCTIONS][HD_MAX_IDENT_LEN];
+    int n_pending_fn_names;
 };
 
 /* -- Compiler struct (full definition) --------------------------------------- */

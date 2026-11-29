@@ -101,6 +101,13 @@ static LONG WINAPI hd_fault_filter(EXCEPTION_POINTERS *ep) {
             rip, (unsigned long)ep->ExceptionRecord->ExceptionCode, modname,
             ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
             (void *)ep->ExceptionRecord->ExceptionInformation[1]);
+    /* A raw stack scan: with no __try there is no other way to say WHICH call
+     * of ours corrupted what. Resolve these with addr2line against the exe. */
+    fprintf(stderr, "  image base %p\n", (void *)GetModuleHandleA(NULL));
+    void *frames[16];
+    USHORT nf = RtlCaptureStackBackTrace(1, 16, frames, NULL);
+    for (USHORT i = 0; i < nf; i++)
+        fprintf(stderr, "  #%u %p\n", (unsigned)i, frames[i]);
     fflush(stderr);
     return EXCEPTION_EXECUTE_HANDLER;
 }

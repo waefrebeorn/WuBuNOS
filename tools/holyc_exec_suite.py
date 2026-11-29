@@ -76,6 +76,27 @@ CASES = [
     ("switch range below","{I64 x=0-1,r=9; switch(x){case 0...7: r=1; break; default: r=7;} r;}", 7, "negative side"),
 ]
 
+# (name, whole-program source, expected) -- compiled as a translation unit with
+# functions, then the entry point is called. This is where the multi-function
+# bugs lived: forward calls fell through to a function-pointer load, and the
+# entry-point name was read out of the AST AFTER it had been freed.
+PROGRAMS = [
+    ("one fn",            "I64 f(I64 x){ return x*7; }\nI64 main(){ return f(6); }\n", 42),
+    ("two fns",           "I64 twice(I64 x){ return x*2; }\nI64 main(){ return twice(21); }\n", 42),
+    ("forward call",      "I64 main(){ return later(4); }\nI64 later(I64 x){ return x+38; }\n", 42),
+    ("three fns",         "I64 add3(I64 a,I64 b,I64 c){ return a+b+c; }\n"
+                          "I64 twice(I64 x){ return x*2; }\n"
+                          "I64 main(){ return add3(1,2,7); }\n", 10),
+    ("nested call",       "I64 add3(I64 a,I64 b,I64 c){ return a+b+c; }\n"
+                          "I64 twice(I64 x){ return x*2; }\n"
+                          "I64 main(){ return add3(1,2,twice(5)); }\n", 13),
+    ("recursion",         "I64 fib(I64 n){ if(n<2) return n; return fib(n-1)+fib(n-2); }\n"
+                          "I64 main(){ return fib(10); }\n", 55),
+    ("range + call",      "I64 f(I64 x){ switch(x){ case 0...7: return 1; default: return 0; } }\n"
+                          "I64 main(){ return f(3)*10+f(9); }\n", 10),
+    ("chain in fn",       "I64 in02(I64 v){ return 0<=v<3; }\nI64 main(){ return in02(2)*10+in02(7); }\n", 10),
+]
+
 
 def build(tmp):
     exe = os.path.join(tmp, "holyd_run.exe" if os.name == "nt" else "holyd_run")
@@ -109,7 +130,21 @@ def main(argv):
                 print(f"  {'ok  ' if ok else 'FAIL'} {name:20s} {src[:52]:54s} got={got} want={want}")
                 if not ok and note:
                     print(f"       note: {note}")
-        print(f"=== holyc_exec: {passed} passed, {failed} failed (of {len(CASES)}) ===")
+        for name, src, want in PROGRAMS:
+            path = os.path.join(tmp, "prog.hc")
+            with open(path, "w") as f:
+                f.write(src)
+            r = subprocess.run([exe, path], capture_output=True, text=True,
+                               cwd=tmp, timeout=60)
+            got = (r.stdout + r.stderr).strip().splitlines()
+            got = got[0] if got else "<crashed rc=%d>" % r.returncode
+            ok = got == str(want)
+            passed += ok
+            failed += not ok
+            if not ok or verbose:
+                print(f"  {'ok  ' if ok else 'FAIL'} prog:{name:20s} got={got} want={want}")
+        total = len(CASES) + len(PROGRAMS)
+        print(f"=== holyc_exec: {passed} passed, {failed} failed (of {total}) ===")
         return 0 if failed == 0 else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

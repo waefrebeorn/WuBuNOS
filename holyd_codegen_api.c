@@ -410,18 +410,31 @@ void *hd_compile_func(const char *source, const char *func_name) {
     /* If no func_name specified, use first function */
     if (!target_func) target_func = funcs[0];
 
+    /* Copy the entry-point NAME now: hd_ast_free(ast) below releases the node,
+     * and every lookup after that point was reading target_func->ident out of
+     * freed memory. That use-after-free is why 3-function sources "had no
+     * function main" (deterministic under gdb, a fault inside ucrtbase when
+     * the freed block had been reused). */
+    char target_name[HD_MAX_IDENT_LEN];
+    if (target_func && target_func->ident) {
+        strncpy(target_name, target_func->ident, HD_MAX_IDENT_LEN - 1);
+        target_name[HD_MAX_IDENT_LEN - 1] = '\0';
+    } else {
+        target_name[0] = '\0';
+    }
+
     /* Generate all functions into a single code buffer so they can call each other */
     HDGen gen;
     hd_gen_init(&gen);
-    /* Register all function names in the gen's function table for cross-referencing */
-    for (int i = 0; i < n_funcs; i++) {
-        if (funcs[i]->ident && gen.n_functions < HD_MAX_FUNCTIONS) {
-            strncpy(gen.functions[gen.n_functions].name, funcs[i]->ident, 63);
-            gen.functions[gen.n_functions].name[63] = '\0';
-            /* func_ptr will be patched after code generation */
-            gen.functions[gen.n_functions].func_ptr = NULL;
-            gen.n_functions++;
-        }
+    /* Record the names that WILL exist, so a call to a function compiled
+     * later is recognised as a forward call. They deliberately do NOT go into
+     * gen.functions: an empty entry there (name with func_ptr NULL) made the
+     * compiler crash inside the C runtime for 3-function sources. */
+    for (int i = 0; i < n_funcs && gen.n_pending_fn_names < HD_MAX_FUNCTIONS; i++) {
+        if (!funcs[i]->ident) continue;
+        strncpy(gen.pending_fn_names[gen.n_pending_fn_names], funcs[i]->ident, HD_MAX_IDENT_LEN - 1);
+        gen.pending_fn_names[gen.n_pending_fn_names][HD_MAX_IDENT_LEN - 1] = '\0';
+        gen.n_pending_fn_names++;
     }
 
     /* Generate each function, recording its code offset */
@@ -448,7 +461,7 @@ void *hd_compile_func(const char *source, const char *func_name) {
      * old re-alloc path below (jit_alloc_exec(code_size+data_size)) asked
      * for 0 bytes -> NULL and returned NULL for every requested function.
      * Return the already-exec'd func_ptr for the named function. */
-    if (target_func && target_func->ident) {
+    if (target_name[0]) {
         /* Every body now has an address: fill in the forward calls that could
          * not be encoded while their target was still being compiled. */
         hd_patch_forward_calls(&gen, NULL);
@@ -471,7 +484,7 @@ void *hd_compile_func(const char *source, const char *func_name) {
         }
         for (int i = 0; i < gen.n_functions; i++) {
             if (gen.functions[i].func_ptr &&
-                strcmp(gen.functions[i].name, target_func->ident) == 0) {
+                strcmp(gen.functions[i].name, target_name) == 0) {
                 free(gen.code);
                 free(gen.data);
                 return gen.functions[i].func_ptr;
@@ -514,10 +527,10 @@ void *hd_compile_func(const char *source, const char *func_name) {
     }
 
     /* If a specific function was requested, return a thunk that adjusts offset */
-    if (target_func && target_func->ident) {
+    if (target_name[0]) {
         /* Find the target function's offset */
         for (int j = 0; j < n_foffsets; j++) {
-            if (strcmp(foffsets[j].name, target_func->ident) == 0) {
+            if (strcmp(foffsets[j].name, target_name) == 0) {
                 /* Return the exec base; caller can use offset if needed.
                  * For JIT_CALL compatibility, we return the target function address directly. */
                 free(gen.code);

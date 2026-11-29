@@ -648,12 +648,32 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                     gen->n_functions = saved_n_functions;
                     memcpy(gen->functions, saved_functions, sizeof(HDFunction) * HD_MAX_FUNCTIONS);
                   
-                    strncpy(gen->functions[gen->n_functions].name,
-                            node->ident, HD_MAX_IDENT_LEN - 1);
-                    gen->functions[gen->n_functions].func_ptr = exec;
-                    gen->functions[gen->n_functions].code_size = func_body_size;
-                    gen->functions[gen->n_functions].n_params = node->n_params;
-                    gen->functions[gen->n_functions].ret_type = node->type;
+                    /* Fill the pre-registered placeholder for this name in
+                     * place instead of appending a duplicate. hd_compile_func
+                     * registers every function name up-front (so calls can be
+                     * resolved by name), and appending a second entry with the
+                     * same name left two candidates -- which crashed the
+                     * compiler inside the C runtime for any 3-function source
+                     * with a non-trivial middle body. */
+                    int slot = -1;
+                    for (int e = 0; e < gen->n_functions; e++) {
+                        if (gen->functions[e].func_ptr == NULL &&
+                            strcmp(gen->functions[e].name, node->ident) == 0) {
+                            slot = e;
+                            break;
+                        }
+                    }
+                    bool append_slot = (slot < 0);
+                    if (append_slot) {
+                        if (gen->n_functions >= HD_MAX_FUNCTIONS) break;
+                        slot = gen->n_functions;
+                        strncpy(gen->functions[slot].name, node->ident, HD_MAX_IDENT_LEN - 1);
+                        gen->functions[slot].name[HD_MAX_IDENT_LEN - 1] = '\0';
+                    }
+                    gen->functions[slot].func_ptr = exec;
+                    gen->functions[slot].code_size = func_body_size;
+                    gen->functions[slot].n_params = node->n_params;
+                    gen->functions[slot].ret_type = node->type;
                     /* Capture this function's global RIP fixups AFTER the
                      * restore (the memcpy above reset the array). The body
                      * was compiled into a fresh code buffer starting at 0, so
@@ -663,13 +683,13 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         int fn_gp = 0;
                         for (int gp = saved_n_global_patches;
                              gp < gen->n_global_patches && fn_gp < 128; gp++) {
-                            gen->functions[gen->n_functions].global_patches[fn_gp].code_patch_pos =
+                            gen->functions[slot].global_patches[fn_gp].code_patch_pos =
                                 gen->global_patches[gp].code_patch_pos;
-                            gen->functions[gen->n_functions].global_patches[fn_gp].global_offset =
+                            gen->functions[slot].global_patches[fn_gp].global_offset =
                                 gen->global_patches[gp].global_offset;
                             fn_gp++;
                         }
-                        gen->functions[gen->n_functions].n_global_patches = fn_gp;
+                        gen->functions[slot].n_global_patches = fn_gp;
                     }
                     /* Roll back gen->n_global_patches to BEFORE this body so
                      * the function's patches (whose positions are relative to
@@ -681,8 +701,8 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                      * which function owns them so the resolver can find the
                      * exec copy. */
                     for (int fi = fwd_before; fi < gen->n_fwd_calls; fi++)
-                        gen->fwd_calls[fi].owner = gen->n_functions;
-                    gen->n_functions++;
+                        gen->fwd_calls[fi].owner = slot;
+                    if (append_slot) gen->n_functions++;
                 } else {
                     /* Restore on failure */
                     free(gen->code);
