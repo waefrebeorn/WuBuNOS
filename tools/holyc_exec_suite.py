@@ -74,6 +74,11 @@ CASES = [
     ("switch range lo",  "{I64 x=0,r=9; switch(x){case 0...7: r=1; break; default: r=7;} r;}", 1, "inclusive low bound"),
     ("switch range above","{I64 x=8,r=9; switch(x){case 0...7: r=1; break; default: r=7;} r;}", 7, ""),
     ("switch range below","{I64 x=0-1,r=9; switch(x){case 0...7: r=1; break; default: r=7;} r;}", 7, "negative side"),
+
+    # --- HolyC postfix cast: expr(Type), not C's (Type)expr --------------
+    ("suffix cast",      "{I64 x=5; x(I64);}", 5, "cast of an int is a no-op"),
+    ("suffix cast deref","{I64 x=5; I64 *p=&x; *(p(I64 *));}", 5, "cast pointer, then deref"),
+    ("suffix cast store","{I64 a[2]; a[0]=7; I64 *d=a; *d(I64 *)=9; a[0];}", 9, "write through a cast pointer"),
 ]
 
 # (name, whole-program source, expected) -- compiled as a translation unit with
@@ -95,6 +100,8 @@ PROGRAMS = [
     ("range + call",      "I64 f(I64 x){ switch(x){ case 0...7: return 1; default: return 0; } }\n"
                           "I64 main(){ return f(3)*10+f(9); }\n", 10),
     ("chain in fn",       "I64 in02(I64 v){ return 0<=v<3; }\nI64 main(){ return in02(2)*10+in02(7); }\n", 10),
+    # the MiniCompiler.HC idiom: *dst(I64 *)++ = i, i.e. store then advance.
+    ("suffix cast idiom", "I64 main(){ I64 a[4]; a[0]=0; a[1]=0; I64 *d=a; *d(I64 *)++=4; *d=9; return a[0]*10+a[1]; }\n", 49),
 ]
 
 

@@ -1098,11 +1098,55 @@ static HDASTNode *parse_primary(HDParser *p) {
     }
 }
 
+/* HolyC spells a cast as a SUFFIX: `dst(I64 *)++` means `((I64 *)dst)++`.
+ * C's prefix form does not exist in HolyC, and the corpus uses the suffix one
+ * (Demo/Lectures/MiniCompiler.HC). Distinguish it from a call by looking past
+ * '(' for something that starts a type: a builtin type keyword, a typedef
+ * name, or a struct/union named type. */
+static bool hd_suffix_cast_ahead(HDParser *p) {
+    if (peek(p) != HD_TOK_LPAREN) return false;
+    int sp = p->lex->pos, sl = p->lex->line, sc = p->lex->col;
+    HDToken saved = p->lex->tok;
+    advance(p);                                   /* ( */
+    HDTokenType tok = peek(p);
+    bool is_type = false;
+    if ((tok >= HD_KW_I0 && tok <= HD_KW_VOLATILE) || tok == HD_KW_ATOMIC) {
+        is_type = true;
+    } else if (tok == HD_TOK_IDENT) {
+        const char *id = p->lex->tok.text;
+        for (int i = 0; i < p->n_typedefs; i++)
+            if (strcmp(p->typedef_names[i], id) == 0) { is_type = true; break; }
+        if (!is_type)
+            for (int i = 0; i < p->n_named_types; i++)
+                if (strcmp(p->named_type_names[i], id) == 0) { is_type = true; break; }
+    }
+    p->lex->pos = sp; p->lex->line = sl; p->lex->col = sc;
+    p->lex->tok = saved;
+    return is_type;
+}
+
 static HDASTNode *parse_postfix(HDParser *p) {
     HDASTNode *expr = parse_primary(p);
 
     while (true) {
-        if (peek(p) == HD_TOK_LPAREN) {
+        if (hd_suffix_cast_ahead(p)) {
+            /* HolyC postfix cast: expr(Type) */
+            advance(p);                      /* ( */
+            HDType *cast_type = parse_type(p);
+            while (peek(p) == HD_TOK_STAR) {
+                advance(p);
+                HDType *ptr = (HDType *)calloc(1, sizeof(HDType));
+                ptr->kind = HD_TYPE_PTR;
+                ptr->base = cast_type;
+                ptr->size = 8;
+                cast_type = ptr;
+            }
+            expect(p, HD_TOK_RPAREN);
+            HDASTNode *cast = pnew(p, HD_AST_CAST);
+            cast->child = expr;
+            cast->type = cast_type;
+            expr = cast;
+        } else if (peek(p) == HD_TOK_LPAREN) {
             /* Function call */
             advance(p); /* ( */
             HDASTNode *call = pnew(p, HD_AST_FUNC_CALL);

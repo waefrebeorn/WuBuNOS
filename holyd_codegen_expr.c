@@ -444,6 +444,20 @@ void emit_base_addr(HDGen *gen, const HDASTNode *node)
  * EXPRESSION GENERATION
  * ==================================================================== */
 
+/* The identifier behind an lvalue, with any HolyC postfix cast peeled off.
+ * `dst(I64 *)++` increments dst by sizeof(I64), so the CAST's type must win
+ * over the variable's declared type -- dst is a U8* in MiniCompiler.HC, and the
+ * cast is what makes the step 8 rather than 1. Returns NULL when the operand is
+ * not a plain variable. */
+static const char *hd_lvalue_ident(HDASTNode *n, HDType **cast_type) {
+    if (cast_type) *cast_type = NULL;
+    while (n && n->kind == HD_AST_CAST) {
+        if (cast_type && n->type) *cast_type = n->type;
+        n = n->child;
+    }
+    return (n && n->kind == HD_AST_IDENT) ? n->ident : NULL;
+}
+
 int gen_expr(HDGen *gen, const HDASTNode *node) {
     if (!node) return 0;
 
@@ -637,11 +651,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         /* Pre-increment: ++expr */
         case HD_AST_PRE_INC: {
-            if (node->child && node->child->kind == HD_AST_IDENT) {
+            HDType *inc_cast = NULL;
+            const char *inc_id = hd_lvalue_ident(node->child, &inc_cast);
+            if (inc_id) {
                 bool found = false;
                 int off = 0;
                 for (int i = 0; i < gen->symbols.n_locals; i++) {
-                    if (strcmp(gen->symbols.locals[i].name, node->child->ident) == 0) {
+                    if (strcmp(gen->symbols.locals[i].name, inc_id) == 0) {
                         off = gen->symbols.locals[i].stack_offset;
                         found = true;
                         break;
@@ -655,7 +671,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     size_t go = (size_t)(-off - 1);
                     emit_global_load_rax(gen, go);   /* rax = *x */
                     /* Pointer ++ scales by element size; scalar adds 1. */
-                    HDType *pt = resolve_var_type(gen, node->child->ident);
+                    HDType *pt = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr3 = (pt && pt->kind == HD_TYPE_PTR && pt->base);
                     if (is_ptr3)
                         emit_incdec_rax(gen, (int)hd_type_size(pt->base), 1);
@@ -672,7 +688,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     emit_byte(gen, 0x48); emit_byte(gen, 0x8B); emit_byte(gen, 0x85);
                     emit_dword(gen, (uint32_t)(-(int32_t)off & 0xFFFFFFFF));
                     /* Pointer ++ scales by element size; scalar adds 1. */
-                    HDType *pt2 = resolve_var_type(gen, node->child->ident);
+                    HDType *pt2 = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr4 = (pt2 && pt2->kind == HD_TYPE_PTR && pt2->base);
                     if (is_ptr4)
                         emit_incdec_rax(gen, (int)hd_type_size(pt2->base), 1);
@@ -692,11 +708,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         /* Pre-decrement: --expr */
         case HD_AST_PRE_DEC: {
-            if (node->child && node->child->kind == HD_AST_IDENT) {
+            HDType *inc_cast = NULL;
+            const char *inc_id = hd_lvalue_ident(node->child, &inc_cast);
+            if (inc_id) {
                 bool found = false;
                 int off = 0;
                 for (int i = 0; i < gen->symbols.n_locals; i++) {
-                    if (strcmp(gen->symbols.locals[i].name, node->child->ident) == 0) {
+                    if (strcmp(gen->symbols.locals[i].name, inc_id) == 0) {
                         off = gen->symbols.locals[i].stack_offset;
                         found = true;
                         break;
@@ -710,7 +728,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     size_t go = (size_t)(-off - 1);
                     emit_global_load_rax(gen, go);   /* rax = *x */
                     /* Pointer -- scales by element size; scalar subtracts 1. */
-                    HDType *pt = resolve_var_type(gen, node->child->ident);
+                    HDType *pt = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptrd = (pt && pt->kind == HD_TYPE_PTR && pt->base);
                     if (is_ptrd)
                         emit_incdec_rax(gen, (int)hd_type_size(pt->base), 0);
@@ -724,7 +742,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     emit_byte(gen, 0x48); emit_byte(gen, 0x8B); emit_byte(gen, 0x85);
                     emit_dword(gen, (uint32_t)(-(int32_t)off & 0xFFFFFFFF));
                     /* Pointer -- scales by element size; scalar subtracts 1. */
-                    HDType *pt2 = resolve_var_type(gen, node->child->ident);
+                    HDType *pt2 = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptrd2 = (pt2 && pt2->kind == HD_TYPE_PTR && pt2->base);
                     if (is_ptrd2)
                         emit_incdec_rax(gen, (int)hd_type_size(pt2->base), 0);
@@ -744,11 +762,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         /* Post-increment: expr++ */
         case HD_AST_POST_INC: {
-            if (node->child && node->child->kind == HD_AST_IDENT) {
+            HDType *inc_cast = NULL;
+            const char *inc_id = hd_lvalue_ident(node->child, &inc_cast);
+            if (inc_id) {
                 bool found = false;
                 int off = 0;
                 for (int i = 0; i < gen->symbols.n_locals; i++) {
-                    if (strcmp(gen->symbols.locals[i].name, node->child->ident) == 0) {
+                    if (strcmp(gen->symbols.locals[i].name, inc_id) == 0) {
                         off = gen->symbols.locals[i].stack_offset;
                         found = true;
                         break;
@@ -762,7 +782,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     size_t go = (size_t)(-off - 1);
                     emit_global_load_rax(gen, go);     /* rax = old */
                     emit_mov_rdi_rax(gen);             /* rdi = old */
-                    HDType *pt = resolve_var_type(gen, node->child->ident);
+                    HDType *pt = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr = (pt && pt->kind == HD_TYPE_PTR && pt->base);
                     if (is_ptr)
                         emit_incdec_rax(gen, (int)hd_type_size(pt->base), 1);
@@ -776,7 +796,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     emit_byte(gen, 0x48); emit_byte(gen, 0x8B); emit_byte(gen, 0x85);
                     emit_dword(gen, (uint32_t)(-(int32_t)off & 0xFFFFFFFF));
                     emit_mov_rdi_rax(gen);
-                    HDType *pt2 = resolve_var_type(gen, node->child->ident);
+                    HDType *pt2 = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr2 = (pt2 && pt2->kind == HD_TYPE_PTR && pt2->base);
                     if (is_ptr2)
                         emit_incdec_rax(gen, (int)hd_type_size(pt2->base), 1);
@@ -819,11 +839,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         /* Post-decrement: expr-- */
         case HD_AST_POST_DEC: {
-            if (node->child && node->child->kind == HD_AST_IDENT) {
+            HDType *inc_cast = NULL;
+            const char *inc_id = hd_lvalue_ident(node->child, &inc_cast);
+            if (inc_id) {
                 bool found = false;
                 int off = 0;
                 for (int i = 0; i < gen->symbols.n_locals; i++) {
-                    if (strcmp(gen->symbols.locals[i].name, node->child->ident) == 0) {
+                    if (strcmp(gen->symbols.locals[i].name, inc_id) == 0) {
                         off = gen->symbols.locals[i].stack_offset;
                         found = true;
                         break;
@@ -838,7 +860,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     emit_global_load_rax(gen, go);     /* rax = old */
                     emit_mov_rdi_rax(gen);             /* rdi = old */
                     /* Pointer -- scales by element size; scalar subtracts 1. */
-                    HDType *pt = resolve_var_type(gen, node->child->ident);
+                    HDType *pt = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr5 = (pt && pt->kind == HD_TYPE_PTR && pt->base);
                     if (is_ptr5)
                         emit_incdec_rax(gen, (int)hd_type_size(pt->base), 0);
@@ -857,7 +879,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                     /* mov rdi, rax (save old value) */
                     emit_mov_rdi_rax(gen);
                     /* Pointer -- scales by element size; scalar subtracts 1. */
-                    HDType *pt2 = resolve_var_type(gen, node->child->ident);
+                    HDType *pt2 = (inc_cast ? inc_cast : resolve_var_type(gen, inc_id));
                     bool is_ptr6 = (pt2 && pt2->kind == HD_TYPE_PTR && pt2->base);
                     if (is_ptr6)
                         emit_incdec_rax(gen, (int)hd_type_size(pt2->base), 0);
@@ -927,11 +949,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         /* Address-of: &expr */
         case HD_AST_ADDR: {
-            if (node->child && node->child->kind == HD_AST_IDENT) {
+            HDType *inc_cast = NULL;
+            const char *inc_id = hd_lvalue_ident(node->child, &inc_cast);
+            if (inc_id) {
                 bool found = false;
                 int off = 0;
                 for (int i = 0; i < gen->symbols.n_locals; i++) {
-                    if (strcmp(gen->symbols.locals[i].name, node->child->ident) == 0) {
+                    if (strcmp(gen->symbols.locals[i].name, inc_id) == 0) {
                         off = gen->symbols.locals[i].stack_offset;
                         found = true;
                         break;
