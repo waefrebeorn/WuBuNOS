@@ -64,6 +64,10 @@ holyd_mir_eval_dbg2.c
 # Ignore OS files
 .DS_Store
 *~
+
+# Vendored WuBuOS source slice (scripts/fetch_os_sources.sh); the canonical
+# copy is the WuBuOS repository, this is only what the host build compiles.
+externals/wubuos/
 test_gauntlet/depot/writing-c-compiler/upstream/
 test_gauntlet/depot/incremental/upstream/
 test_gauntlet/depot/8cc/upstream/

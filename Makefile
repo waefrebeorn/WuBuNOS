@@ -13,10 +13,19 @@
 #   clean            — remove binaries
 
 CC      = gcc
-OS_ROOT ?= /home/wubu/wubuos/src
+# WuBuOS sources are compiled in: the ISA driver, the gauntlet and the selfhost
+# battery link the portable interpreter/JIT sources from the OS tree and include
+# its headers. Prefer a sibling checkout (read-only dependency, never edited from
+# here); fall back to the vendored slice scripts/fetch_os_sources.sh produces.
+ifeq ($(wildcard ../WuBuOS/src/runtime),)
+OS_ROOT ?= externals/wubuos/src
+else
+OS_ROOT ?= ../WuBuOS/src
+endif
 CFLAGS  = -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -DWUBU_HOSTED \
           -march=native -mavx2 -mfma -frename-registers -funroll-loops -MMD -MP \
-          -include wubu_gnu_compat.h -I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime -fopenmp -Wall -Wextra
+          -include wubu_gnu_compat.h -I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime -fopenmp -Wall -Wextra \
+          -static
 
 # The JIT runtime (wubu_isa_x86_64.c x86_run + the emitter) is miscompiled by
 # the -march=native -mavx2 -mfma auto-vectorizer: 48 x86-64 gauntlet tests
@@ -40,6 +49,7 @@ MIR     = wubu_mir.c wubu_mir_opt.c wubu_mir_lower.c wubu_mir_regalloc.c \
 
 # ISA drivers (10 interpreter-based + 2 JIT stubs + 1 WASM emitter)
 ISA     = wubu_isa_driver.c wubu_isa_jit_stubs.c \
+          wubu_isa_arm64.c \
           wubu_isa_mips.c wubu_isa_m68k.c wubu_isa_riscv.c \
           wubu_isa_8086.c wubu_isa_6502.c wubu_isa_z80.c \
           wubu_isa_8051.c wubu_isa_avr.c wubu_isa_pic.c \
@@ -51,6 +61,9 @@ INTERP  = wubu_m68k_interp.c wubu_z80_interp.c wubu_8051_interp.c \
           wubu_avr_interp.c wubu_pic_interp.c
 
 # OS runtime interpreters (used by 8086, 6502, riscv, mips drivers)
+# The WArm64 encoder: the arm64 backend emits through it, so any rule that
+# links the arm64 driver needs it.
+ARM64_ENC = $(OS_ROOT)/jit/wubu_arm64.c
 OS_INTERP = $(OS_ROOT)/runtime/wubu_6502_interp.c $(OS_ROOT)/runtime/wubu_riscv_interp.c \
             $(OS_ROOT)/runtime/wubu_mips_interp.c $(OS_ROOT)/runtime/wubu_dos_emu.c \
             $(OS_ROOT)/runtime/wubu_dos_emu_mem.c $(OS_ROOT)/runtime/wubu_dos_emu_regs.c \
@@ -92,10 +105,10 @@ GAUN    = test_gauntlet/wubu_test_gauntlet.c test_gauntlet_runner.c \
 all: test_isa_driver test_mir_opt
 
 # ISA driver differential test (10 interpreter-based drivers)
-test_sse2_dadd: $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) test_sse2_dadd.c x86_decode.c jit_stub.c jit_stubs_arm64.c
+test_sse2_dadd: $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) test_sse2_dadd.c x86_decode.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 
-test_isa_driver: $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) test_isa_driver.c x86_decode.c jit_stub.c jit_stubs_arm64.c
+test_isa_driver: $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) test_isa_driver.c x86_decode.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 
 # MIR optimizer test
@@ -103,19 +116,19 @@ test_mir_opt: $(MIR) wubu_tgemm_avx512.o $(ISA) wubu_isa_vulkan.c wubu_isa_spirv
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 
 # Universal test gauntlet (needs full JIT runtime — see OS Makefile for canonical build)
-gauntlet_runner: $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(GAUN) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c
+gauntlet_runner: $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(GAUN) $(OS_ROOT)/runtime/wubu_spawn.c
 	$(CC) $(GAUNTLET_CFLAGS) -I. -Itest_gauntlet $^ $(LDFLAGS) -o gauntlet_runner
 
 # Direct gauntlet (no forking, runs tests in parent process)
-gauntlet_direct: test_gauntlet_direct.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c $(wildcard test_gauntlet/suites/gauntlet_gcc_*.c) $(wildcard test_gauntlet/suites/gauntlet_fujitsu.c) $(wildcard test_gauntlet/suites/gauntlet_extern_*.c) $(wildcard test_gauntlet/suites/gauntlet_c_testsuite.c) $(wildcard test_gauntlet/suites/gauntlet_llvm.c) $(wildcard test_gauntlet/suites/gauntlet_lacc.c)
+gauntlet_direct: test_gauntlet_direct.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c $(wildcard test_gauntlet/suites/gauntlet_gcc_*.c) $(wildcard test_gauntlet/suites/gauntlet_fujitsu.c) $(wildcard test_gauntlet/suites/gauntlet_extern_*.c) $(wildcard test_gauntlet/suites/gauntlet_c_testsuite.c) $(wildcard test_gauntlet/suites/gauntlet_llvm.c) $(wildcard test_gauntlet/suites/gauntlet_lacc.c)
 	$(CC) $(CFLAGS) -I. -Itest_gauntlet $^ $(LDFLAGS) -o $@
 
 # Single test runner (fork+exec model)
-test_single: test_single.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c
+test_single: test_single.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c
 	$(CC) $(CFLAGS) -I. -Itest_gauntlet $^ $(LDFLAGS) -o $@
 
 # Fork+timeout gauntlet v2 (per-test fork with timeout)
-gauntlet_v2: test_gauntlet_v2.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c $(filter-out test_gauntlet_runner.c,$(GAUN))
+gauntlet_v2: test_gauntlet_v2.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c $(filter-out test_gauntlet_runner.c,$(GAUN))
 	$(CC) $(CFLAGS) -I. -Itest_gauntlet $^ $(LDFLAGS) -o $@
 
 # Multi-threaded gauntlet v3 (parallel fork+timeout)
@@ -126,7 +139,7 @@ test_diag: tools/test_diag.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 	./$@
 
-gauntlet_v3: test_gauntlet_v3.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c $(filter-out test_gauntlet_runner.c,$(GAUN))
+gauntlet_v3: test_gauntlet_v3.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c $(filter-out test_gauntlet_runner.c,$(GAUN))
 	$(CC) $(CFLAGS) -I. -Itest_gauntlet $^ $(LDFLAGS) -pthread -o $@
 
 # ---- Run targets ----
@@ -173,7 +186,7 @@ test_mir_float: wubu_mir.c wubu_mir_interp.c wubu_mir_opt.c wubu_mir_lower.c \
 # Differential fuzz oracle: random-MIR cross-check across backends
 # (x86-64 JIT, 8086, interpreter) — finds correctness bugs via differential
 # comparison, no per-case oracle needed.
-test_fuzz_diff: tools/test_fuzz_diff.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stubs_arm64.c
+test_fuzz_diff: tools/test_fuzz_diff.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(ARM64_ENC)
 	$(CC) $(GAUNTLET_CFLAGS) -I. -o $@ $^ -lm
 	./$@ 3000
 
@@ -183,7 +196,7 @@ test_fuzz_diff: tools/test_fuzz_diff.c $(MIR) wubu_tgemm_avx512.o $(filter-out w
 # so the real JIT in wubu_isa_x86_64.c links instead.
 test_tgemm: tools/test_tgemm.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) \
             $(INTERP) $(OS_INTERP) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c \
-            jit_stub.c jit_stub_arm64.c
+            jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c
 	$(CC) $(CFLAGS) -I. -I$(OS_ROOT) -o $@ $^ -lm
 	./$@ 24 24 24
 # Gap audit: adversarial 9P frame fuzzer (2000 inputs across 20 categories)
@@ -195,7 +208,7 @@ test_gap_audit: isa-test/gap_audit.c $(MIR) wubu_tgemm_avx512.o
 # Uses x86-64 JIT + all available interpreter backends.
 # Links ALL ISA drivers to satisfy wubu_isa_driver.c's registry,
 # including the vulkan stub and jit_stub.c for arm64.
-test_selfhost_battery: isa-test/selfhost_battery.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stubs_arm64.c
+test_selfhost_battery: isa-test/selfhost_battery.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. -I$(OS_ROOT) $^ -o $@ -lm
 	./$@
 
@@ -357,7 +370,7 @@ bench_f32_gemm: tools/bench_f32_gemm.c wubu_tgemm.c wubu_tgemm.h wubu_tgemm_avx5
 	$(CC) -O3 -std=c11 -mavx2 -mfma -fopenmp -I. $< wubu_tgemm.c wubu_tgemm_avx512.o -lm -o $@
 	./$@
 # MIR float32 GEMM test (interpreter + JIT)
-test_mir_f32_gemm: tools/test_mir_f32_gemm.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stub_arm64.c
+test_mir_f32_gemm: tools/test_mir_f32_gemm.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c
 	$(CC) $(CFLAGS) -I. -I$(OS_ROOT) -o $@ $^ -lm
 	./$@
 # AVX-512DQ int64 GEMM (Zen 4+) — separate TU, separate flags
@@ -369,13 +382,13 @@ bench_bf16_gemm: tools/bench_bf16_gemm.c wubu_tgemm.c wubu_tgemm.h wubu_tgemm_av
 	$(CC) -O3 -std=c11 -mavx2 -mfma -mavx512f -mavx512vl -mavx512bf16 -fopenmp -I. $< wubu_tgemm.c wubu_tgemm_avx512.o -lm -o $@
 
 # JIT float32 GEMM performance benchmark
-bench_jit_f32: tools/bench_jit_f32.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stub_arm64.c wubu_tgemm_avx512.o
+bench_jit_f32: tools/bench_jit_f32.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c wubu_tgemm_avx512.o
 	$(CC) $(CFLAGS) -O2 -I. -I$(OS_ROOT) -mavx2 -mfma -o $@ $^ -lm
 	./$@
 
 # Dot product benchmark
-bench_dotprod: tools/bench_dotprod.c $(filter-out wubu_softfloat.c,$(MIR) wubu_tgemm_avx512.o) $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stub_arm64.c
-	$(CC) $(CFLAGS) -O2 -I. -I$(OS_ROOT) $< $(filter-out wubu_softfloat.c,$(MIR) wubu_tgemm_avx512.o) $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stub_arm64.c -lm -o $@
+bench_dotprod: tools/bench_dotprod.c $(filter-out wubu_softfloat.c,$(MIR) wubu_tgemm_avx512.o) $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c
+	$(CC) $(CFLAGS) -O2 -I. -I$(OS_ROOT) $< $(filter-out wubu_softfloat.c,$(MIR) wubu_tgemm_avx512.o) $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c -lm -o $@
 	./$@
 
 # Speed benchmark: interpreter performance
@@ -401,7 +414,7 @@ test_wasm_backend: tools/test_wasm_backend.c jit/wubu_isa_wasm.c jit/wubu_isa_wa
 # MIR pipeline self-hosting battery
 # Uses hd_eval_mir() (MIR path) instead of hd_eval() (legacy direct codegen)
 # Links ALL ISA drivers to satisfy wubu_isa_driver.c's registry.
-test_mir_battery: tools/test_mir_battery.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c jit_stubs_arm64.c
+test_mir_battery: tools/test_mir_battery.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 	./$@
 
@@ -410,28 +423,28 @@ test_mir_battery: tools/test_mir_battery.c $(MIR) wubu_tgemm_avx512.o $(filter-o
 # and the MODERN holyd_mir_eval must agree on the same construct-heavy programs
 # (pointer-walk string checksum, struct members, multi-digit parse, a lexer).
 # Anchors are the loader-path results verified in wubuos tokenizer_test.
-test_backend_consistency: tools/test_backend_consistency.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c jit_stubs_arm64.c
+test_backend_consistency: tools/test_backend_consistency.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 	./$@
 
-test_mir_dump: tools/test_mir_dump.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c jit_stubs_arm64.c
+test_mir_dump: tools/test_mir_dump.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 	./$@
 
-test_mir_debug: tools/test_mir_debug.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c jit_stubs_arm64.c
+test_mir_debug: tools/test_mir_debug.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) holyd_mir_eval.c holyd_semantic.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c jit_stub.c $(ARM64_ENC)
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
 	./$@
 
-debug_jit: tools/debug_jit.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c jit_stub_arm64.c wubu_tgemm_avx512.o
+debug_jit: tools/debug_jit.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(OS_ROOT)/jit/wubu_arm64.c wubu_tgemm_avx512.o
 	$(CC) $(CFLAGS) -O2 -I. -I$(OS_ROOT) -mavx2 -mfma -o $@ $^ -lm
 
 
 
 
 
-test_fib_debug: tools/test_fib_debug.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c
+test_fib_debug: tools/test_fib_debug.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c
 	$(CC) $(CFLAGS) -I. $^ $(LDFLAGS) -o $@
-jit_test: tools/jit_test.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) jit_stubs_arm64.c $(OS_ROOT)/runtime/wubu_spawn.c
+jit_test: tools/jit_test.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) $(JIT_SRC) $(OS_ROOT)/runtime/wubu_spawn.c
 	$(CC) $(CFLAGS) -I. -I$(OS_ROOT) $^ $(LDFLAGS) -o $@
 
 # Test targets must always run: make otherwise reports "up to date" and skips

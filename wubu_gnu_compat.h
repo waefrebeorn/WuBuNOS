@@ -16,6 +16,8 @@
 /* POSIX mkdir(path, mode) -> Win32 _mkdir(path) */
 #include <direct.h>
 #define mkdir(path, mode) _mkdir(path)
+/* alarm/sigaction/sigsetjmp watchdog surface used by the ISA driver tests */
+#include "compat/win32/wubu_posix_sig.h"
 #else
 #define wubu_aligned_free(p) free(p)
 #endif
