@@ -326,6 +326,11 @@ int64_t hd_eval(const char *source) {
         }
     }
 
+    /* Fill in forward calls (a callee whose body was generated after the
+     * caller). Sites inside function bodies are patched through their owner's
+     * exec buffer; sites in the module buffer use `exec`. */
+    hd_patch_forward_calls(&gen, exec);
+
     /* Make memory executable. The data section holds global variables that
      * are written at runtime (e.g. `x = 5` stores into it), so when a data
      * section exists the page must remain writable (RWX). Only drop write
@@ -444,6 +449,26 @@ void *hd_compile_func(const char *source, const char *func_name) {
      * for 0 bytes -> NULL and returned NULL for every requested function.
      * Return the already-exec'd func_ptr for the named function. */
     if (target_func && target_func->ident) {
+        /* Every body now has an address: fill in the forward calls that could
+         * not be encoded while their target was still being compiled. */
+        hd_patch_forward_calls(&gen, NULL);
+        if (getenv("HOLYD_DEBUG_FUNCS")) {
+            fprintf(stderr, "[funcs] n=%d nfwd=%d\n", gen.n_functions, gen.n_fwd_calls);
+            for (int i = 0; i < gen.n_functions; i++)
+                fprintf(stderr, "  [%d] %-12s ptr=%p size=%zu\n", i, gen.functions[i].name,
+                        gen.functions[i].func_ptr, gen.functions[i].code_size);
+            for (int i = 0; i < gen.n_fwd_calls; i++)
+                fprintf(stderr, "  fwd %-12s imm=%zu owner=%d\n", gen.fwd_calls[i].name,
+                        gen.fwd_calls[i].imm_pos, gen.fwd_calls[i].owner);
+            /* Dump each body so a crashing call site can be disassembled. */
+            for (int i = 0; i < gen.n_functions; i++) {
+                if (!gen.functions[i].func_ptr || !gen.functions[i].code_size) continue;
+                char path[128];
+                snprintf(path, sizeof path, "func_%d_%s.bin", i, gen.functions[i].name);
+                FILE *df = fopen(path, "wb");
+                if (df) { fwrite(gen.functions[i].func_ptr, 1, gen.functions[i].code_size, df); fclose(df); }
+            }
+        }
         for (int i = 0; i < gen.n_functions; i++) {
             if (gen.functions[i].func_ptr &&
                 strcmp(gen.functions[i].name, target_func->ident) == 0) {

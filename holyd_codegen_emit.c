@@ -70,6 +70,56 @@ void patch_rel32(HDGen *gen, size_t patch_pos, size_t target_pos) {
  * x86-64 INSTRUCTION PATTERNS
  * ==================================================================== */
 
+
+/* -- Forward function calls ----------------------------------------- *
+ * See the fwd_calls field in HDGen. Emits `mov rax, imm64=0; call rax` and
+ * remembers where the immediate sits so the address can be filled in once the
+ * target body has been generated. */
+int hd_note_forward_call(HDGen *gen, const char *name) {
+    if (!gen || !name || !name[0]) return 0;
+    if (strcmp(name, gen->current_function) == 0) return 0;   /* self: rel32 path */
+    int known = 0;
+    for (int i = 0; i < gen->n_functions; i++)
+        if (strcmp(gen->functions[i].name, name) == 0) { known = 1; break; }
+    if (!known || gen->n_fwd_calls >= 64) return 0;
+
+    emit_mov_rax_imm64(gen, 0);
+    size_t imm_pos = gen->code_size - 8;      /* 48 B8 <imm64> */
+    emit_byte(gen, 0xFF); emit_byte(gen, 0xD0);   /* call rax */
+
+    int k = gen->n_fwd_calls++;
+    strncpy(gen->fwd_calls[k].name, name, HD_MAX_IDENT_LEN - 1);
+    gen->fwd_calls[k].name[HD_MAX_IDENT_LEN - 1] = '\0';
+    gen->fwd_calls[k].imm_pos = imm_pos;
+    gen->fwd_calls[k].owner = -1;   /* FUNC_DECL stamps the owning function */
+    return 1;
+}
+
+int hd_patch_forward_calls(HDGen *gen, void *main_exec) {
+    int patched = 0;
+    if (!gen) return 0;
+    for (int i = 0; i < gen->n_fwd_calls; i++) {
+        uint8_t *base = (uint8_t *)main_exec;
+        if (gen->fwd_calls[i].owner >= 0) {
+            if (gen->fwd_calls[i].owner >= gen->n_functions) continue;
+            base = (uint8_t *)gen->functions[gen->fwd_calls[i].owner].func_ptr;
+        }
+        if (!base) continue;
+        /* Skip placeholder entries: the pre-registered name has no address. */
+        void *target = NULL;
+        for (int f = 0; f < gen->n_functions; f++)
+            if (strcmp(gen->functions[f].name, gen->fwd_calls[i].name) == 0 &&
+                gen->functions[f].func_ptr) {
+                target = gen->functions[f].func_ptr;
+                break;
+            }
+        if (!target) continue;
+        memcpy(base + gen->fwd_calls[i].imm_pos, &target, sizeof(void *));
+        patched++;
+    }
+    return patched;
+}
+
 void emit_mov_rax_imm64(HDGen *gen, int64_t val) {
     emit_byte(gen, 0x48);  /* REX.W */
     emit_byte(gen, 0xB8);  /* mov rax, imm64 */

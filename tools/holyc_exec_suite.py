@@ -83,6 +83,8 @@ def build(tmp):
            "-include", "wubu_gnu_compat.h", "-I.", "-Icompat/win32",
            "-I../WuBuOS/src/jit", "-I../WuBuOS/src/runtime", "-o", exe]
     cmd += [os.path.join(REPO, s) for s in SRCS]
+    if os.name == "nt":
+        cmd.append("-lpsapi")   # holyd_run names the faulting module on Windows
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO)
     if r.returncode != 0:
         sys.exit("build failed:\n" + "\n".join(l for l in r.stderr.splitlines() if "error" in l)[:3000])

@@ -493,6 +493,7 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         strncpy(gen->current_function, node->ident, HD_MAX_IDENT_LEN - 1);
                         gen->current_function[HD_MAX_IDENT_LEN - 1] = '\0';
                         gen->n_self_call_patches = 0;
+                        int fwd_before = gen->n_fwd_calls;   /* calls made in this body */
                         gen->module_scope = false;  /* body vars are locals again */
            
                         emit_prologue(gen);
@@ -675,6 +676,12 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                      * the function's OWN buffer) never leak into the main-code
                      * patch loop. */
                     gen->n_global_patches = saved_n_global_patches;
+                    /* Calls this body made to functions compiled later have
+                     * imm64 offsets relative to THIS body's buffer; record
+                     * which function owns them so the resolver can find the
+                     * exec copy. */
+                    for (int fi = fwd_before; fi < gen->n_fwd_calls; fi++)
+                        gen->fwd_calls[fi].owner = gen->n_functions;
                     gen->n_functions++;
                 } else {
                     /* Restore on failure */

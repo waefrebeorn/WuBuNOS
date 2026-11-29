@@ -21,6 +21,11 @@
 
 #include "holyd_types.h"
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 void *hd_compile_func(const char *source, const char *func_name);
 int64_t hd_eval(const char *source);
 
@@ -37,6 +42,69 @@ static char *slurp(const char *path) {
     fclose(f);
     return buf;
 }
+
+#if defined(_WIN32)
+/* holyd emits System V code: rdi/rsi/rdx/rcx/r8/r9 are scratch there, but on
+ * Win64 rdi/rsi/rbx/r12-r15 are CALLEE-saved. Calling generated code straight
+ * from C therefore corrupts the caller's own locals -- which surfaced as a
+ * fault inside the C runtime (heap/printf) *after* the compiled function had
+ * returned the right value. Save them in our own data and restore after. */
+/* `used`: only the asm below refers to it, so the optimiser would drop it. */
+__attribute__((used)) static int64_t g_hd_saved[7];
+__attribute__((naked))
+static int64_t hd_call_preserving(void *fn) {
+    __asm__(
+        "movq %rbx, g_hd_saved+0(%rip)\n"
+        "movq %rsi, g_hd_saved+8(%rip)\n"
+        "movq %rdi, g_hd_saved+16(%rip)\n"
+        "movq %r12, g_hd_saved+24(%rip)\n"
+        "movq %r13, g_hd_saved+32(%rip)\n"
+        "movq %r14, g_hd_saved+40(%rip)\n"
+        "movq %r15, g_hd_saved+48(%rip)\n"
+        /* Every emitted body opens with sub $0x100 (or more) and then uses the
+         * space below RSP, so the callee needs a real budget, not 16 bytes of
+         * alignment slack. Sizing this too small silently overwrote the C
+         * caller's locals and faulted later inside ucrtbase. */
+        "sub $65600, %rsp\n"
+        "call *%rcx\n"
+        "add $65600, %rsp\n"
+        "movq g_hd_saved+0(%rip), %rbx\n"
+        "movq g_hd_saved+8(%rip), %rsi\n"
+        "movq g_hd_saved+16(%rip), %rdi\n"
+        "movq g_hd_saved+24(%rip), %r12\n"
+        "movq g_hd_saved+32(%rip), %r13\n"
+        "movq g_hd_saved+40(%rip), %r14\n"
+        "movq g_hd_saved+48(%rip), %r15\n"
+        "ret\n");
+}
+static LONG WINAPI hd_fault_filter(EXCEPTION_POINTERS *ep) {
+    void *rip = (void *)ep->ContextRecord->Rip;
+    /* Name the module that owns RIP: a fault inside ucrtbase/ntdll is a
+     * corrupted caller, one inside a 0x0000-prefixed private mapping is the
+     * compiled code itself. */
+    char modname[MAX_PATH] = "?";
+    HMODULE mods[256]; DWORD need = 0;
+    HANDLE hp = GetCurrentProcess();
+    if (EnumProcessModules(hp, mods, sizeof mods, &need)) {
+        DWORD n = need / sizeof(HMODULE);
+        for (DWORD i = 0; i < n; i++) {
+            MODULEINFO mi;
+            if (GetModuleInformation(hp, mods[i], &mi, sizeof mi) &&
+                (uint8_t *)rip >= (uint8_t *)mi.lpBaseOfDll &&
+                (uint8_t *)rip < (uint8_t *)mi.lpBaseOfDll + mi.SizeOfImage) {
+                GetModuleFileNameA(mods[i], modname, sizeof modname);
+                break;
+            }
+        }
+    }
+    fprintf(stderr, "fault at rip=%p code=0x%lx module=%s access=%s %p\n",
+            rip, (unsigned long)ep->ExceptionRecord->ExceptionCode, modname,
+            ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
+            (void *)ep->ExceptionRecord->ExceptionInformation[1]);
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
 
 int main(int argc, char **argv) {
     const char *path = NULL, *func = "main", *expr = NULL;
@@ -60,6 +128,13 @@ int main(int argc, char **argv) {
     char *src = slurp(path);
     if (!src) { fprintf(stderr, "cannot read %s\n", path); return 2; }
 
+#if defined(_WIN32)
+    /* A JIT'd body that faults kills the process with a bare 0xC0000005 and no
+     * address. Report RIP instead: "the compiled code jumped to X" is a
+     * different bug from "the compiler crashed". MinGW has no __try, so this
+     * is the process-wide last-chance filter. */
+    SetUnhandledExceptionFilter(hd_fault_filter);
+#endif
     int64_t (*fn)(void) = (int64_t (*)(void))hd_compile_func(src, func);
     if (!fn) {
         /* A parse/codegen failure is a result, not a crash: report the entry
@@ -68,7 +143,13 @@ int main(int argc, char **argv) {
         free(src);
         return 2;
     }
+    if (getenv("HOLYD_TRACE")) { fprintf(stderr, "compiled ok fn=%p\n", (void *)fn); fflush(stderr); }
+#if defined(_WIN32)
+    int64_t r = hd_call_preserving((void *)fn);
+#else
     int64_t r = fn();
+#endif
+    if (getenv("HOLYD_TRACE")) { fprintf(stderr, "ran fn()\n"); fflush(stderr); }
     printf("%lld\n", (long long)r);
     fflush(stdout);
     free(src);

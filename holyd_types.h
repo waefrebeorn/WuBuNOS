@@ -430,6 +430,16 @@ struct HDGen {
      * to exec, these get patched: rel32 = fn_ptr - (exec + patch_pos + 4). */
     struct { size_t code_patch_pos; void *fn_ptr; } call_patches[32];
     int n_call_patches;
+    /* Forward function calls. hd_compile_func registers every function NAME
+     * up-front with func_ptr NULL, so a call to a function defined later in
+     * the file has no address to encode. Such a call emits `mov rax,0; call
+     * rax` and records the imm64 position here; the resolver patches it once
+     * every body has an address. Without this the call fell through to the
+     * "call through a function-pointer variable" path, loaded an unrelated
+     * local, and jumped to garbage (0xC0000005) -- i.e. any two-function
+     * HolyC program crashed at run time. */
+    struct { size_t imm_pos; char name[HD_MAX_IDENT_LEN]; int owner; } fwd_calls[64];
+    int n_fwd_calls;
 };
 
 /* -- Compiler struct (full definition) --------------------------------------- */

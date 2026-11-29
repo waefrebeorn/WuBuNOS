@@ -98,6 +98,38 @@ is excluded from the Lua score.
    entry point is `hd_eval`. **This is why the exec suite drives `hd_eval`.**
    Fixing it means rewriting call rel32s against the image base at dump time.
 
+## Multi-function programs: forward calls fixed, a deeper crash remains
+
+`hd_compile_func` pre-registers every function name with `func_ptr == NULL`,
+then appends the real entry once its body is generated. A call to a function
+defined earlier hit the *placeholder* first, found a NULL address, and fell
+through to the "call through a function-pointer variable" path — loading an
+unrelated local and jumping to it. Any multi-function HolyC program therefore
+died with 0xC0000005 (`I64 f(x){return x*2;} I64 main(){return f(21);}`).
+
+Fixed in three places:
+- `hd_note_forward_call()` records the call site (imm64 of `mov rax,imm; call
+  rax`) when the name is known but has no address yet; `FUNC_DECL` stamps which
+  function's buffer owns it.
+- `hd_patch_forward_calls()` fills those sites in once every body exists —
+  called from `hd_eval` and `hd_compile_func`.
+- name lookups now prefer an entry that actually has code, instead of the
+  pre-registered placeholder.
+
+Verified: two- and three-function programs that call earlier-defined functions
+now return correct values (42, 11, 20, 10, 10, 18, 9 across the shapes tested).
+
+**Still broken, and it is NOT this change:** programs whose middle function has
+a non-trivial body (e.g. `add3` + `twice` + `main`) still die with a fault
+inside `ucrtbase.dll` while *compiling* — before any generated code runs. The
+same sources crash identically at commit `261564c` (checked by building the
+previous commit in a worktree), so this is a pre-existing heap corruption in the
+multi-function compile path, not a regression from the forward-call work.
+Reproducers: `add3(a,b,c)` + `twice(x)` + `main(){add3(1,2,7)}` crashes;
+`add3` + `unused(x){return x;}` + the same `main` works. Next probe is the
+`gen->functions` save/restore dance in `HD_AST_FUNC_DECL` (it memcpy's the whole
+`HDFunction` array per body) plus the per-function `jit_alloc_exec` copy.
+
 ## Remaining two, with the construct identified
 
 - `Demo/Lectures/MiniCompiler.HC` — postfix cast `dst(I64 *)++`: HolyC casts

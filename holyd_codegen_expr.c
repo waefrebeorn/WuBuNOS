@@ -1484,10 +1484,15 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                 if (node->callee && node->callee->kind == HD_AST_IDENT) {
                     /* Look up function in function table */
                     void *func_addr = NULL;
+                    /* hd_compile_func pre-registers every name with func_ptr
+                     * NULL and then APPENDS the real entry once its body is
+                     * generated, so the first name match can be the empty
+                     * placeholder. Prefer a match that actually has code. */
                     for (int i = 0; i < gen->n_functions; i++) {
-                        if (strcmp(gen->functions[i].name, node->callee->ident) == 0) {
+                        if (strcmp(gen->functions[i].name, node->callee->ident) == 0 &&
+                            (gen->functions[i].func_ptr || !func_addr)) {
                             func_addr = gen->functions[i].func_ptr;
-                            break;
+                            if (func_addr) break;
                         }
                     }
                     if (func_addr) {
@@ -1495,6 +1500,9 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                         emit_mov_rax_imm64(gen, (int64_t)func_addr);
                         /* call rax: FF D0 */
                         emit_byte(gen, 0xFF); emit_byte(gen, 0xD0);
+                    } else if (hd_note_forward_call(gen, node->callee->ident)) {
+                        /* Name is registered but its body is not generated yet:
+                         * `mov rax,0; call rax` + an imm64 patch record. */
                     } else {
                         /* Check extern C functions */
                         for (int i = 0; i < gen->n_extern_funcs; i++) {

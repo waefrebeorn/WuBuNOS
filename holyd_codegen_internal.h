@@ -44,6 +44,17 @@ void patch_rel32(HDGen *gen, size_t patch_pos, size_t target_pos);
 
 void emit_mov_rax_imm64(HDGen *gen, int64_t val);
 
+/* Record a call to a function whose body has not been generated yet (its name
+ * is in the table with func_ptr == NULL). Emits `mov rax,0; call rax` and
+ * stores the imm64 position for hd_patch_forward_calls(). Returns 1 if it
+ * emitted and recorded, 0 if the name is not a known function. */
+int  hd_note_forward_call(HDGen *gen, const char *name);
+
+/* Patch every recorded forward call now that the targets exist. `main_exec`
+ * is the module code buffer (NULL when every call lives inside a function
+ * body). Returns how many sites were patched. */
+int  hd_patch_forward_calls(HDGen *gen, void *main_exec);
+
 /* -- Global (data-section) variable access ----------------------- */
 /* Emits a RIP-relative mov rax, [rip+disp32] load of a data-section global
  * at `global_offset` and records a patch so the caller (hd_eval /
