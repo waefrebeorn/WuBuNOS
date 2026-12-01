@@ -1,0 +1,4 @@
+set pagination off
+break holyd_parse.c:96
+run externals/templeos/Compiler/PrsStmt.HC
+bt 12

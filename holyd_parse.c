@@ -90,9 +90,15 @@ static void parse_fatal(HDParser *p, const char *msg) {
 }
 
 static HDTokenType peek(HDParser *p) {
-    /* Liveness probe: a non-advancing parse loop shows up as an explosion of
-     * peek() calls at one position. Reports where instead of hanging forever. */
+    /* Liveness probe, on NON-PROGRESS rather than on total work. The old form counted
+     * every peek() in the process and fired at 20 million, which took ~1.5 s and reported
+     * whatever position the parser happened to be at when the counter crossed the line --
+     * a byte offset with no relation to the construct that was stuck. Counting peeks at ONE
+     * position finds the stall itself: 200k peeks without the lexer moving is a loop that
+     * cannot advance, and the position printed is the token it is stuck on. */
     static unsigned long ticks;
+    static size_t last_pos = (size_t)-1;
+    static unsigned long stall;
     if (++ticks > 20000000UL) {
         fprintf(stderr, "[parse-peek] spun at pos=%zu tok=%d '%s' line=%d col=%d caller=%p\n",
                 (size_t)p->lex->pos, (int)p->lex->tok.type,
@@ -105,6 +111,28 @@ static HDTokenType peek(HDParser *p) {
         p->fatal_error = true;
         p->lex->has_error = true;   /* stops hd_parse_compilation_unit's loop */
         return HD_TOK_EOF;
+    }
+    if (p->lex->pos == last_pos) {
+        if (++stall > 200000UL) {
+            {
+                const char *s = p->lex->src ? p->lex->src + p->lex->pos : "";
+                int w = 0;
+                while (w < 60 && s[w]) w++;
+                fprintf(stderr, "[parse-stall] no lexer progress at pos=%zu tok=%d '%s' line=%d col=%d near:%.*s\n",
+                        (size_t)p->lex->pos, (int)p->lex->tok.type,
+                        p->lex->tok.text ? p->lex->tok.text : "?", p->lex->line, p->lex->col,
+                        w, s);
+            }
+            fflush(stderr);
+            stall = 0;
+            p->has_error = true;
+            p->fatal_error = true;
+            p->lex->has_error = true;
+            return HD_TOK_EOF;
+        }
+    } else {
+        last_pos = p->lex->pos;
+        stall = 0;
     }
     return p->lex->tok.type;
 }
@@ -1784,7 +1812,28 @@ static HDASTNode *parse_stmt(HDParser *p) {
                     parse_error(p, "statement before first case in switch");
                     break;
                 }
+                /* PROGRESS GUARD. A statement the parser cannot consume returns without
+                 * advancing, and this loop then spins on the same token until the peek()
+                 * liveness probe fires 20 million calls later -- which reports a byte
+                 * position and nothing else. Corpora contain such constructs (a label, a
+                 * HolyC idiom), so refuse the file BY NAME OF THE TOKEN instead of spinning. */
+                size_t before = p->lex->pos;
                 hd_ast_add_stmt(current->body, parse_stmt(p));
+                /* An ERROR must leave the loop. A statement that failed without consuming
+                 * anything (here: an expression statement ending in '{') left has_error set,
+                 * the loop asked for the next statement at the same token, failed the same
+                 * way, and spun forever -- PrsStmt.HC, the last unparseable file in the
+                 * TempleOS corpus, was blocked on exactly this. Recovery belongs to the
+                 * caller, which is what parse_block() already does. */
+                if (p->has_error) break;
+                if (p->lex->pos == before) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "no progress parsing a statement in switch (token '%s')",
+                             p->lex->tok.text ? p->lex->tok.text : "?");
+                    parse_error(p, msg);
+                    if (peek(p) != HD_TOK_EOF) advance(p);
+                    break;
+                }
             }
         }
         expect(p, HD_TOK_RBRACE);
