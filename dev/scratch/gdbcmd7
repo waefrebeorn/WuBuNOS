@@ -1,0 +1,6 @@
+set pagination off
+set environment WUBU_ONE=int f(int a,int b){return 7;} f(1,2);
+run
+bt 10
+info registers rip rbp rsp rsi rdi rax
+x/6i $rip-8

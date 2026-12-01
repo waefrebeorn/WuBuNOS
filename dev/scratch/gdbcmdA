@@ -1,0 +1,8 @@
+set pagination off
+set environment WUBU_ONE=int f(int a,int b){return 7;} f(1,2);
+break holyd_codegen_api.c:117
+run
+printf "pp=%p\n", pp
+watch -l *(char[96]*)(pp-16)
+continue
+bt 6

@@ -20,7 +20,18 @@
 
 /* JIT_CALL macro from jit.h  --  call function pointer with 0 args */
 #ifndef JIT_CALL
-#define JIT_CALL(fn) ((int64_t(*)(void))(fn))()
+/* The emitted code follows the System V AMD64 convention: args in rdi, rsi, rdx, rcx, r8,
+ * r9, and rdi/rsi are VOLATILE. The host compiler on Windows follows the Microsoft
+ * convention, where rdi and rsi are CALLEE-saved. Calling generated code directly from C
+ * therefore lets the JIT destroy two registers the host is holding live values in.
+ *
+ * That is not theoretical: hd_eval kept `pp` (the preprocessed text) in rdi/rsi, a two-argument
+ * call left the second argument (2) there, and the later free(pp) reported heap corruption
+ * 0xC0000374 -- with the corrupting write nowhere near the heap. Every probe with two or more
+ * arguments "crashed" for this reason. hd_jit_invoke saves the MS-nonvolatile registers the
+ * codegen touches (rdi, rsi) around the call and returns the code's rax. */
+int64_t hd_jit_invoke(void *fn);
+#define JIT_CALL(fn) hd_jit_invoke((void *)(fn))
 #endif
 
 /* -- Code Emission Helpers ---------------------------------------- */

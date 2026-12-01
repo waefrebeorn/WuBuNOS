@@ -201,7 +201,10 @@ test_mir_float: wubu_mir.c wubu_mir_interp.c wubu_mir_opt.c wubu_mir_lower.c \
 # Differential fuzz oracle: random-MIR cross-check across backends
 # (x86-64 JIT, 8086, interpreter) — finds correctness bugs via differential
 # comparison, no per-case oracle needed.
-test_fuzz_diff: tools/test_fuzz_diff.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(ARM64_ENC)
+# wubu_softfloat.c is a prerequisite because the generator builds f32/bf16 values with
+# wubu_sf_f32_to_bf16(); without it the compiler saw implicit declarations and the whole
+# target failed to build on any platform, which removed a gate rather than failing it.
+test_fuzz_diff: tools/test_fuzz_diff.c wubu_softfloat.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(ARM64_ENC)
 	$(CC) $(GAUNTLET_CFLAGS) -I. -o $@ $^ -lm
 	./$@ 3000
 
@@ -217,6 +220,12 @@ test_tgemm: tools/test_tgemm.c $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_
 # Gap audit: adversarial 9P frame fuzzer (2000 inputs across 20 categories)
 test_gap_audit: isa-test/gap_audit.c $(MIR) wubu_tgemm_avx512.o
 	$(CC) $(CFLAGS) -I. -o $@ isa-test/gap_audit.c $(MIR) wubu_tgemm_avx512.o -lm
+	./$@
+
+# A one-file harness for hd_eval(): same link line as the battery, so a construct can be
+# isolated without rebuilding the whole target. `make test_dbg_hdeval`.
+test_dbg_hdeval: tools/dbg_hdeval2.c $(FRONT) $(MIR) wubu_tgemm_avx512.o $(filter-out wubu_isa_jit_stubs.c,$(ISA)) wubu_isa_x86_64.c wubu_isa_vulkan.c wubu_isa_spirv.c $(INTERP) $(OS_INTERP) jit_stub.c $(ARM64_ENC)
+	$(CC) $(CFLAGS) -I. -I$(OS_ROOT) $^ -o $@ -lm
 	./$@
 
 # Self-hosting battery: every C11 construct the compiler must support

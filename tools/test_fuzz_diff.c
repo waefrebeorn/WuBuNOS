@@ -23,11 +23,25 @@
 #include <string.h>
 #include <stdint.h>
 #include <limits.h>
+#include "wubu_mir.h"
+#include "wubu_isa_driver.h"
+#include "wubu_softfloat.h"      /* wubu_sf_f32_to_bf16: the generator builds bf16 values */
+
+/* Crash isolation. POSIX forks and reads the child's results through a pipe. Windows has no
+ * fork(), and a backend that faults must not take the fuzzer with it, so the same isolation is
+ * done by re-running THIS binary in a child mode: the parent passes the LCG state, the child
+ * rebuilds the identical program (the generator is deterministic from that state), runs the
+ * backends, writes five int64 results to a file and exits. A non-zero exit is a crash.
+ * The alternative -- dropping the target on Windows -- removes a gate instead of porting it. */
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#define FD_SETSIZE_ 0
+#else
 #include <unistd.h>
 #include <sys/wait.h>
 #include <signal.h>
-#include "wubu_mir.h"
-#include "wubu_isa_driver.h"
+#endif
 
 static uint64_t g_lcg;
 static uint64_t lcg_next(void){
@@ -349,7 +363,79 @@ static long fuzz_native_f32(long n)
     return bad;
 }
 
+#ifdef _WIN32
+/* Run one seed in a child process: same binary, `--child` mode. Returns 1 when the child
+ * exited normally AND wrote five results; 0 means a crash (the caller counts it as one). */
+static int run_seed_isolated(uint64_t lcg_state, int64_t out[5], int *child_rc) {
+    char tmp[MAX_PATH], exe[MAX_PATH];
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(tmp + strlen(tmp), sizeof tmp - strlen(tmp), "wubu_fuzz_%lu.bin",
+             (unsigned long)GetCurrentProcessId());
+    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return 0;
+    DeleteFileA(tmp);
+
+    char cmd[MAX_PATH * 3];
+    snprintf(cmd, sizeof cmd, "\"%s\" --child %llu \"%s\"",
+             exe, (unsigned long long)lcg_state, tmp);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 0;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    *child_rc = (int)code;
+    if (code != 0) { DeleteFileA(tmp); return 0; }   /* crash or failed backend */
+
+    FILE *f = fopen(tmp, "rb");
+    if (!f) return 0;
+    size_t got = fread(out, sizeof(int64_t), 5, f);
+    fclose(f);
+    DeleteFileA(tmp);
+    return got == 5;
+}
+#endif
+
 int main(int argc, char **argv){
+#ifdef _WIN32
+    /* Child mode: rebuild the SAME program from the LCG state the parent snapshotted, run the
+     * backends, write five int64 results and exit. Everything the generator draws comes from
+     * g_lcg, so replaying from the snapshot reproduces the program exactly. */
+    if (argc >= 4 && !strcmp(argv[1], "--child")) {
+        g_lcg = strtoull(argv[2], NULL, 10);
+        const wubu_isa_driver_t *ca = wubu_isa_find("x86-64");
+        const wubu_isa_driver_t *cb = wubu_isa_find("8086");
+        int cgpu = getenv("WUBU_FUZZ_GPU") != NULL;
+        const wubu_isa_driver_t *cg = cgpu ? wubu_isa_find("ptx") : NULL;
+        const wubu_isa_driver_t *cv = cgpu ? wubu_isa_find("vulkan") : NULL;
+        wubu_mir_prog_t prog;
+        wubu_mir_init(&prog);
+        int64_t want = 0;
+        int fits16 = 0;
+        int nstmts = 3 + (int)(lcg_next() % 8);
+        build_random(&prog, nstmts, &want, &fits16);
+        int64_t a = ca ? run_prog(&prog, ca) : wubu_mir_interp(&prog);
+        int64_t b = cb ? run_prog(&prog, cb) : wubu_mir_interp(&prog);
+        int64_t g = cg ? run_prog(&prog, cg) : -9999;
+        int64_t v = cv ? run_prog(&prog, cv) : -9999;
+        int64_t r = wubu_mir_interp(&prog);
+        int64_t out[5] = {a, b, g, v, r};
+        wubu_mir_free(&prog);
+        FILE *f = fopen(argv[3], "wb");
+        if (!f) return 2;
+        size_t wrote = fwrite(out, sizeof out[0], 5, f);
+        fclose(f);
+        return (wrote == 5) ? 0 : 3;
+    }
+#endif
     long n = 3000;
     if (argc > 1) n = strtol(argv[1], NULL, 10);
     g_lcg = 0xDEADBEEFCAFEBABEULL;
@@ -387,6 +473,17 @@ int main(int argc, char **argv){
         }
         g_lcg = pre_lcg;   /* restore: the dump path consumed LCG state */
 
+#ifdef _WIN32
+        int64_t out[5];
+        int child_rc = 0;
+        int clean = run_seed_isolated((uint64_t)pre_lcg, out, &child_rc);
+        wubu_mir_free(&prog);   /* parent frees its own copy */
+        if (!clean){
+            crash++;
+            if (crash <= 25) printf("[crash] seed %ld: child exit=%d\n", s, child_rc);
+            continue;
+        }
+#else
         int pipefd[2];
         if (pipe(pipefd)!=0){ wubu_mir_free(&prog); continue; }
         pid_t pid = fork();
@@ -423,6 +520,7 @@ int main(int argc, char **argv){
                     WIFSIGNALED(status)?WTERMSIG(status):0);
             continue;
         }
+#endif
         int64_t a=out[0], b=out[1], g=out[2], v=out[3], r=out[4];
         /* any backend returning the -9999 sentinel = compile failure (not a bug).
          * Backends that fail to compile here (e.g. the x86-64 native-JIT driver

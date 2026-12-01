@@ -1,0 +1,10 @@
+set pagination off
+set environment WUBU_ONE=int f(int a,int b){return 7;} f(1,2);
+break free
+run
+printf "free#1 rcx=%p\n", $rcx
+continue
+printf "free#2 rcx=%p\n", $rcx
+continue
+printf "free#3 rcx=%p\n", $rcx
+bt 4

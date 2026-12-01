@@ -20,6 +20,66 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* -- SysV -> Microsoft x64 argument shims (Windows host) --------------------
+ *
+ * Generated code passes arguments System V style (rdi, rsi, rdx, rcx, r8, r9).
+ * Every host extern it calls -- Print, FpWriteFile, strlen, memcpy ... -- was
+ * compiled by the MSVC-ABI compiler, which reads the first four in rcx, rdx,
+ * r8, r9 and requires 32 bytes of shadow space. Calling one directly from
+ * generated code therefore hands it garbage: `strlen(x)` read rcx, and the
+ * self-hosting battery reported strlen/strcmp/memcpy as CRASH while every
+ * pure-arithmetic probe passed.
+ *
+ * These stubs shuffle the first four arguments into the Microsoft registers,
+ * reserve the shadow space, call the real function and return its rax. They
+ * are emitted as top-level asm so the address handed to the JIT is the shim
+ * itself (a C wrapper would be entered with the same wrong registers). */
+#if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define WUBU_ABI_SHIM 1
+
+/* Declared so the address-taking code below sees real symbols; the bodies are
+ * the asm labels emitted immediately after. */
+void hdabi_print(void);  void hdabi_fpwrite(void);
+void hdabi_strlen(void); void hdabi_strcmp(void); void hdabi_strcpy(void);
+void hdabi_memcpy(void); void hdabi_memset(void); void hdabi_memcmp(void);
+
+#define WUBU_SYSV_STUB(shim, target) \
+    ".text\n" \
+    ".globl " #shim "\n" \
+    ".def " #shim "; .scl 2; .type 32; .endef\n" \
+    #shim ":\n" \
+    "  movq %rdx, %r10\n" \
+    "  movq %rcx, %r11\n" \
+    "  movq %rdi, %rcx\n" \
+    "  movq %rsi, %rdx\n" \
+    "  movq %r10, %r8\n" \
+    "  movq %r11, %r9\n" \
+    "  subq $0x28, %rsp\n" \
+    "  call " #target "\n" \
+    "  addq $0x28, %rsp\n" \
+    "  ret\n"
+
+__asm__(WUBU_SYSV_STUB(hdabi_print,     wubu_print)
+        WUBU_SYSV_STUB(hdabi_fpwrite,   wubu_fp_write_file)
+        WUBU_SYSV_STUB(hdabi_strlen,    strlen)
+        WUBU_SYSV_STUB(hdabi_strcmp,    strcmp)
+        WUBU_SYSV_STUB(hdabi_strcpy,    strcpy)
+        WUBU_SYSV_STUB(hdabi_memcpy,    memcpy)
+        WUBU_SYSV_STUB(hdabi_memset,    memset)
+        WUBU_SYSV_STUB(hdabi_memcmp,    memcmp));
+
+void *hdabi_addr_print(void)    { return (void *)hdabi_print; }
+void *hdabi_addr_fpwrite(void)  { return (void *)hdabi_fpwrite; }
+void *hdabi_addr_strlen(void)   { return (void *)hdabi_strlen; }
+void *hdabi_addr_strcmp(void)   { return (void *)hdabi_strcmp; }
+void *hdabi_addr_strcpy(void)   { return (void *)hdabi_strcpy; }
+void *hdabi_addr_memcpy(void)   { return (void *)hdabi_memcpy; }
+void *hdabi_addr_memset(void)   { return (void *)hdabi_memset; }
+void *hdabi_addr_memcmp(void)   { return (void *)hdabi_memcmp; }
+#else
+#define HD_EXTERN(fn) ((void *)(fn))
+#endif
+
 /* -- HolyD runtime host functions --------------------------------- */
 
 /* Print(const char *s) -- emit a NUL-terminated string to stdout. */
@@ -75,14 +135,22 @@ void hd_register_holyd_runtime(HDGen *gen) {
     strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, "Print",
             HD_MAX_IDENT_LEN - 1);
     gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+#ifdef WUBU_ABI_SHIM
+    gen->extern_funcs[gen->n_extern_funcs].func_addr = hdabi_addr_print();
+#else
     gen->extern_funcs[gen->n_extern_funcs].func_addr = (void *)wubu_print;
+#endif
     gen->n_extern_funcs++;
 
     if (gen->n_extern_funcs >= 32) return;
     strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, "FpWriteFile",
             HD_MAX_IDENT_LEN - 1);
     gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+#ifdef WUBU_ABI_SHIM
+    gen->extern_funcs[gen->n_extern_funcs].func_addr = hdabi_addr_fpwrite();
+#else
     gen->extern_funcs[gen->n_extern_funcs].func_addr = (void *)wubu_fp_write_file;
+#endif
     gen->n_extern_funcs++;
 
     /* -i_make_shit_code: every language's favorite function, registered
@@ -92,24 +160,44 @@ void hd_register_holyd_runtime(HDGen *gen) {
     strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, "print",
             HD_MAX_IDENT_LEN - 1);
     gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+#ifdef WUBU_ABI_SHIM
+    gen->extern_funcs[gen->n_extern_funcs].func_addr = hdabi_addr_print();
+#else
     gen->extern_funcs[gen->n_extern_funcs].func_addr = (void *)wubu_print;
+#endif
     gen->n_extern_funcs++;
 
     if (gen->n_extern_funcs >= 32) return;
     strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, "puts",
             HD_MAX_IDENT_LEN - 1);
     gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+#ifdef WUBU_ABI_SHIM
+    gen->extern_funcs[gen->n_extern_funcs].func_addr = hdabi_addr_print();
+#else
     gen->extern_funcs[gen->n_extern_funcs].func_addr = (void *)wubu_print;
+#endif
     gen->n_extern_funcs++;
 
-    /* libc string/memory functions every kernel driver + the desktop use. */
+    /* libc string/memory functions every kernel driver + the desktop use.
+     * On a Windows host these are the SysV->MS argument shims, not the C
+     * wrappers: generated code passes args in rdi/rsi, the wrappers read
+     * rcx/rdx. Everywhere else the wrappers are the SysV entry point. */
     struct { const char *name; void *addr; } const libc[] = {
+#ifdef WUBU_ABI_SHIM
+        { "strlen",  hdabi_addr_strlen()  },
+        { "strcmp",  hdabi_addr_strcmp()  },
+        { "strcpy",  hdabi_addr_strcpy()  },
+        { "memcpy",  hdabi_addr_memcpy()  },
+        { "memset",  hdabi_addr_memset()  },
+        { "memcmp",  hdabi_addr_memcmp()  },
+#else
         { "strlen",  (void *)wubu_strlen  },
         { "strcmp",  (void *)wubu_strcmp  },
         { "strcpy",  (void *)wubu_strcpy  },
         { "memcpy",  (void *)wubu_memcpy  },
         { "memset",  (void *)wubu_memset  },
         { "memcmp",  (void *)wubu_memcmp  },
+#endif
     };
     for (size_t i = 0; i < sizeof(libc) / sizeof(libc[0]); i++) {
         if (gen->n_extern_funcs >= 32) return;

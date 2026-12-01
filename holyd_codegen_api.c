@@ -110,6 +110,29 @@ static void gen_if_expr(HDGen *gen, HDASTNode *ast) {
     patch_rel32(gen, jmp_patch, end_label);
 }
 
+/* See the comment on JIT_CALL in holyd_codegen_internal.h: the generated code is System V,
+ * the host on Windows is Microsoft x64, and rdi/rsi are nonvolatile there. Align to 16 before
+ * the call so generated movaps-style code sees the frame it expects. */
+int64_t hd_jit_invoke(void *fn) {
+#if defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    int64_t out;
+    __asm__ __volatile__(
+        "pushq %%rdi\n\t"
+        "pushq %%rsi\n\t"
+        "subq  $8, %%rsp\n\t"
+        "call  *%[fn]\n\t"
+        "addq  $8, %%rsp\n\t"
+        "popq  %%rsi\n\t"
+        "popq  %%rdi\n\t"
+        : "=a"(out)
+        : [fn] "r"(fn)
+        : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory");
+    return out;
+#else
+    return ((int64_t (*)(void))fn)();
+#endif
+}
+
 int64_t hd_eval(const char *source) {
     /* Preprocess #define macros and strip directives before lexing —
      * real kernel source is full of them and the lexer has no '#' support. */
@@ -340,6 +363,26 @@ int64_t hd_eval(const char *source) {
         if (!exec) { free(gen.code); free(gen.data); free(pp); return 0; }
     }
 
+    /* WUBU_DUMP_CODE=<path>: write the generated code bytes so a wrong encoding can be
+     * disassembled instead of guessed at. Set before JIT_CALL, when the buffer is complete. */
+    if (getenv("WUBU_DUMP_CODE")) {
+        FILE *df = fopen(getenv("WUBU_DUMP_CODE"), "wb");
+        if (df) {
+            fwrite(gen.code, 1, gen.code_size, df);
+            fclose(df);
+        }
+        /* Function bodies live in their own exec buffers, so each one is dumped beside the
+         * module code: <path>.f<index>. The chunk alone says nothing about a callee's frame. */
+        for (int f = 0; f < gen.n_functions; f++) {
+            char fp[1024];
+            snprintf(fp, sizeof fp, "%s.f%d", getenv("WUBU_DUMP_CODE"), f);
+            FILE *gf = fopen(fp, "wb");
+            if (!gf) continue;
+            if (gen.functions[f].func_ptr && gen.functions[f].code_size)
+                fwrite(gen.functions[f].func_ptr, 1, gen.functions[f].code_size, gf);
+            fclose(gf);
+        }
+    }
     int64_t result = JIT_CALL(exec);
     jit_free_exec(exec, gen.code_size + gen.data_size);
     free(gen.code);

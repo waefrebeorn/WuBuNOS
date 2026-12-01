@@ -1,0 +1,10 @@
+set pagination off
+set environment WUBU_ONE=int f(int a,int b){return 7;} f(1,2);
+break holyd_codegen_api.c:366
+run
+print gen.code
+print gen.data
+print gen.code_size
+print gen.data_size
+print pp
+continue

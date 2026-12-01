@@ -223,6 +223,47 @@ static const Probe PROBES[] = {
 
 #define NPROBES ((int)(sizeof(PROBES)/sizeof(PROBES[0])))
 
+#ifdef _WIN32
+/* Windows has no fork(). The same isolation is done by re-running THIS binary in a child
+ * mode (`--child <probe-index> <outfile>`): the child evaluates one probe, writes the result
+ * and exits, the parent waits with a deadline and terminates it if it spins. Without this the
+ * whole target failed to BUILD on Windows, which silently removed a gate rather than failing
+ * one -- and this is the battery that pins every C11 construct the compiler claims to support. */
+#include <windows.h>
+
+static int run_isolated(int idx, long long expect, int nonzero)
+{
+    char tmp[MAX_PATH], exe[MAX_PATH], cmd[MAX_PATH * 3];
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(tmp + strlen(tmp), sizeof tmp - strlen(tmp), "wubu_battery_%lu.bin",
+             (unsigned long)GetCurrentProcessId());
+    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return 2;
+    DeleteFileA(tmp);
+    snprintf(cmd, sizeof cmd, "\"%s\" --child %d \"%s\"", exe, idx, tmp);
+
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 2;
+    DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+    if (w == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 1); }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+
+    long long result = 0;
+    FILE *f = fopen(tmp, "rb");
+    size_t got = f ? fread(&result, sizeof result, 1, f) : 0;
+    if (f) fclose(f);
+    DeleteFileA(tmp);
+    if (getenv("WUBU_BATTERY_DEBUG"))
+        fprintf(stderr, "[battery] probe %d child rc=%lu got=%zu value=%lld\n",
+                idx, (unsigned long)code, got, (long long)result);
+    if (w == WAIT_TIMEOUT || code != 0 || got != 1) return 2;
+    if (nonzero) return (result != 0) ? 0 : 1;
+    return (result == expect) ? 0 : 1;
+}
+#else
 /* run hd_eval in a FORKED child so a crash isolates cleanly.
  * returns 0 if child returned expected, 1 wrong, 2 crash/abort */
 static int run_isolated(const Probe *probe)
@@ -282,8 +323,34 @@ static int run_isolated(const Probe *probe)
     return (result == expect) ? 0 : 1;
 }
 
-int main(void)
+#endif   /* _WIN32 */
+
+/* one entry point for both implementations */
+static int run_probe(int idx)
 {
+#ifdef _WIN32
+    return run_isolated(idx, PROBES[idx].expect, PROBES[idx].nonzero);
+#else
+    return run_isolated(&PROBES[idx]);
+#endif
+}
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN32
+    if (argc >= 4 && !strcmp(argv[1], "--child")) {
+        int idx = atoi(argv[2]);
+        if (idx < 0 || idx >= NPROBES) return 2;
+        long long r = hd_eval(PROBES[idx].src);
+        FILE *f = fopen(argv[3], "wb");
+        if (!f) return 2;
+        size_t wrote = fwrite(&r, sizeof r, 1, f);
+        fclose(f);
+        return (wrote == 1) ? 0 : 3;
+    }
+#else
+    (void)argc; (void)argv;
+#endif
     printf("=== SELF-HOSTING GAP ENUMERATOR ===\n");
     printf("compiling every C11 construct our kernel+desktop needs...\n\n");
 
@@ -292,7 +359,7 @@ int main(void)
     long long gotval[100];
 
     for (int i = 0; i < NPROBES; i++) {
-        int rc = run_isolated(&PROBES[i]);
+        int rc = run_probe(i);
         if (rc == 0) {
             pass++;
             printf("  PASS  %-22s\n", PROBES[i].name);

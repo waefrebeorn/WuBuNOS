@@ -1,0 +1,3 @@
+set pagination off
+run --child 47 "C:/Users/eman5/AppData/Local/hermes/cache/scratch/o.bin"
+bt 12
