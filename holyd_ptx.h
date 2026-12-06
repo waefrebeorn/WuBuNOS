@@ -52,10 +52,14 @@ void ptx_emit_holyd_gpu_matmul(PTXGen *gen);
 /* Public API: Compile HolyD source to PTX for GPU execution */
 char *hd_compile_ptx(const char *source);
 
-/* PTX runtime execution via CUDA driver API (stub) */
+/* PTX runtime execution via CUDA driver API. args = addrs of
+ * [dA, dB, dC, M, N, K]; grid/block derived from M/N (one warp per
+ * 16x8 tile). Returns 0 on success, -1 on failure. */
 int hd_exec_ptx(const char *ptx_code, void **args, int num_args);
 
-/* HolyD built-in: GpuMatMul(ptr A, ptr B, ptr C, I64 M, I64 N, I64 K) */
+/* HolyD built-in: GpuMatMul(A f16[M*K] row-major, B f16[K*N]
+ * col-major, C f32[M*N] row-major; M%16==0, N%8==0, K%16==0).
+ * Returns 0 on success, -1 on bad args / device error. */
 int64_t hd_builtin_gpu_matmul(int64_t A, int64_t B, int64_t C, 
                                int64_t M, int64_t N, int64_t K);
 

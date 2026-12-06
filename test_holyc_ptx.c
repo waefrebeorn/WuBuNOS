@@ -80,10 +80,11 @@ static void test_emitters(void) {
 
     ptx_gen_init(&gen);
     ptx_emit_mma_f16_m16n8k16(&gen, "Ra", "Rb", "Rc");
-    CHECK(HAS(gen.code, "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16"),
-          "mma emitter emits the m16n8k16 FP16 tensor-core instruction");
-    CHECK(HAS(gen.code, "{Ra0, Ra1, Ra2, Ra3}"),
-          "mma emitter names the accumulator registers");
+    CHECK(HAS(gen.code, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
+          "mma emitter emits the m16n8k16 FP16xFP16->FP32 tensor-core instruction");
+    CHECK(HAS(gen.code, "{Ra0, Ra1, Ra2, Ra3}"), "mma emitter names the A-fragment registers");
+    CHECK(HAS(gen.code, "{Rb0, Rb1}"), "mma emitter names the B-fragment registers");
+    CHECK(HAS(gen.code, "{Rc0, Rc1, Rc2, Rc3}"), "mma emitter names the accumulator registers");
     free(gen.code);
 }
 
@@ -108,14 +109,40 @@ static void test_compile(void) {
 static void test_runtime_contract(void) {
     printf("\n[PTX Runtime Contract]\n");
     CHECK(hd_exec_ptx(NULL, NULL, 0) == -1, "NULL PTX/args is rejected");
-    CHECK(hd_builtin_gpu_matmul(0, 0, 0, 0, 0, 0) == 0,
-          "GpuMatMul built-in returns 0");
+    /* The builtin used to (void)-cast every arg and return 0. It must
+     * now REJECT invalid input honestly (-1), never fake success. */
+    CHECK(hd_builtin_gpu_matmul(0, 0, 0, 0, 0, 0) == -1,
+          "GpuMatMul built-in rejects NULL/zero args");
+    static uint16_t dummy[4096];
+    static float dummy_c[4096];
+    CHECK(hd_builtin_gpu_matmul((int64_t)(uintptr_t)dummy,
+                                (int64_t)(uintptr_t)dummy,
+                                (int64_t)(uintptr_t)dummy_c,
+                                15, 16, 32) == -1,
+          "GpuMatMul built-in rejects M%16!=0");
+    CHECK(hd_builtin_gpu_matmul((int64_t)(uintptr_t)dummy,
+                                (int64_t)(uintptr_t)dummy,
+                                (int64_t)(uintptr_t)dummy_c,
+                                16, 16, 16) == 0,
+          "GpuMatMul built-in computes 16x16x16 (device or CPU-ref)");
 }
 
 #ifdef HAS_CUDA
-/* Real GPU leg: compile WuBu's PTX, load it with the driver, resolve the
- * kernel and launch it on the device.  Proves the whole PTX path works, not
- * just the text emitter. */
+/* float->half for exactly-representable small values (test data only). */
+static uint16_t test_f32_to_half(float f) {
+    union { float f; uint32_t u; } v; v.f = f;
+    uint32_t sign = (v.u >> 16) & 0x8000u;
+    int exp = (int)((v.u >> 23) & 0xffu) - 112;
+    uint32_t mant = v.u & 0x7fffffu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+/* Real GPU numeric gate: the tensor-core kernel must produce the
+ * EXACT integer matmul (small-int inputs are exact in f16/f32, so any
+ * fragment-layout error shows up as a wrong value, not rounding).
+ * The old gate only checked launch rc==0 and never read C back. */
 static void test_gpu_exec(void) {
     printf("\n[PTX GPU Execution]\n");
     if (cuInit(0) != CUDA_SUCCESS) { printf("  [skip] no CUDA driver\n"); return; }
@@ -123,7 +150,6 @@ static void test_gpu_exec(void) {
     CUdevice dev;
     if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { printf("  [skip] no device\n"); return; }
 
-    /* cuMemAlloc needs a current context. */
     CUcontext ctx = NULL;
     if (cuCtxCreate(&ctx, 0, dev) != CUDA_SUCCESS) {
         printf("  [skip] cannot create a context\n");
@@ -134,20 +160,79 @@ static void test_gpu_exec(void) {
     cuDeviceGetName(name, sizeof(name), dev);
     printf("        device: %s\n", name);
 
+    /* Multi-tile shape: 32x16x32 (2 m-tiles x 2 n-tiles x K-step 2). */
+    enum { M = 32, N = 16, K = 32 };
+    static uint16_t hA[M * K], hB[K * N];
+    static float hC[M * N], expect[M * N];
+    for (int m = 0; m < M; m++)
+        for (int k = 0; k < K; k++) {
+            int v = ((m * 3 + k * 7) % 5) - 2;
+            hA[m * K + k] = test_f32_to_half((float)v);
+        }
+    for (int n = 0; n < N; n++)          /* B col-major: idx n*K+k */
+        for (int k = 0; k < K; k++) {
+            int v = ((k * 5 + n * 11) % 3) - 1;
+            hB[n * K + k] = test_f32_to_half((float)v);
+        }
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            int acc = 0;
+            for (int k = 0; k < K; k++)
+                acc += (((m * 3 + k * 7) % 5) - 2) * (((k * 5 + n * 11) % 3) - 1);
+            expect[m * N + n] = (float)acc;
+        }
+
     CUdeviceptr dA = 0, dB = 0, dC = 0;
-    unsigned M = 16, N = 8, K = 16;
-    int ok = (cuMemAlloc(&dA, 256) == CUDA_SUCCESS) &&
-             (cuMemAlloc(&dB, 256) == CUDA_SUCCESS) &&
-             (cuMemAlloc(&dC, 256) == CUDA_SUCCESS);
-    CHECK(ok, "device memory allocated for A/B/C");
+    int ok = (cuMemAlloc(&dA, sizeof(hA)) == CUDA_SUCCESS) &&
+             (cuMemAlloc(&dB, sizeof(hB)) == CUDA_SUCCESS) &&
+             (cuMemAlloc(&dC, sizeof(hC)) == CUDA_SUCCESS);
+    CHECK(ok, "device memory allocated for A/B/C (exact sizes)");
     if (!ok) { cuCtxDestroy(ctx); return; }
+
+    memset(hC, 0xFF, sizeof(hC));  /* poison: proves the kernel wrote C */
+    ok = cuMemcpyHtoD(dA, hA, sizeof(hA)) == CUDA_SUCCESS &&
+         cuMemcpyHtoD(dB, hB, sizeof(hB)) == CUDA_SUCCESS &&
+         cuMemcpyHtoD(dC, hC, sizeof(hC)) == CUDA_SUCCESS;
+    CHECK(ok, "inputs copied to device");
 
     char *ptx = hd_compile_ptx("return 42;");
     CHECK(ptx != NULL, "PTX generated for the GPU path");
 
-    void *args[6] = { &dA, &dB, &dC, &M, &N, &K };
+    unsigned Mu = M, Nu = N, Ku = K;
+    void *args[6] = { &dA, &dB, &dC, &Mu, &Nu, &Ku };
     int rc = ptx ? hd_exec_ptx(ptx, args, 6) : -1;
-    CHECK(rc == 0, "hd_exec_ptx loads, resolves and launches the kernel on the GPU");
+    CHECK(rc == 0, "hd_exec_ptx launches the mma kernel (derived grid)");
+
+    /* Bad dims must be rejected, not launched. */
+    unsigned badM = 15;
+    void *bad_args[6] = { &dA, &dB, &dC, &badM, &Nu, &Ku };
+    CHECK(ptx && hd_exec_ptx(ptx, bad_args, 6) == -1,
+          "hd_exec_ptx rejects M%16!=0");
+
+    memset(hC, 0, sizeof(hC));
+    ok = cuMemcpyDtoH(hC, dC, sizeof(hC)) == CUDA_SUCCESS;
+    CHECK(ok, "result copied back from device");
+    int exact = ok;
+    int bad_i = -1;
+    for (int i = 0; i < M * N; i++)
+        if (hC[i] != expect[i]) { exact = 0; bad_i = i; break; }
+    if (!exact && bad_i >= 0)
+        printf("        first mismatch C[%d]=%f want %f\n", bad_i, hC[bad_i], expect[bad_i]);
+    CHECK(exact, "tensor-core kernel result is EXACT vs CPU reference (32x16x32)");
+
+    /* The HolyD builtin end-to-end (host buffers in/out). */
+    memset(hC, 0xFF, sizeof(hC));
+    int64_t brc = hd_builtin_gpu_matmul((int64_t)(uintptr_t)hA,
+                                        (int64_t)(uintptr_t)hB,
+                                        (int64_t)(uintptr_t)hC, M, N, K);
+    CHECK(brc == 0, "hd_builtin_gpu_matmul runs end-to-end");
+    exact = (brc == 0);
+    bad_i = -1;
+    for (int i = 0; i < M * N; i++)
+        if (hC[i] != expect[i]) { exact = 0; bad_i = i; break; }
+    if (!exact && bad_i >= 0)
+        printf("        builtin first mismatch C[%d]=%f want %f\n", bad_i, hC[bad_i], expect[bad_i]);
+    CHECK(exact, "hd_builtin_gpu_matmul result is EXACT");
 
     cuMemFree(dA); cuMemFree(dB); cuMemFree(dC);
     cuCtxDestroy(ctx);
