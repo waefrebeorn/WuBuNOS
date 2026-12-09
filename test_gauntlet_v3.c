@@ -231,8 +231,17 @@ int main(int argc, char **argv) {
     }
 
     /* 4431 tests x 14 targets is a full-day run, so it cannot be part of any tier. WUBU_GAUNTLET_LIMIT
-       samples the first n tests per target; unset means the whole corpus. Configurable ceiling,
-       never a hardcoded one -- the same knob the other runner got. */
+       samples the first n tests -- but the corpus is ordered by suite, so the first 30 tests are all
+       gcc_torture and an "85% pass rate" from them says nothing about the other twelve corpora.
+       WUBU_GAUNTLET_STRIDE=k keeps every k-th test instead, spreading the sample across all suites.
+       Both are ceilings a caller sets, never a hardcoded shortening of the suite. */
+    const char *gstride = getenv("WUBU_GAUNTLET_STRIDE");
+    if (gstride && atoi(gstride) > 1) {
+        int k = atoi(gstride), n = 0;
+        for (int i = 0; i < n_tests; i += k) all_tests[n++] = all_tests[i];
+        fprintf(stderr, "  (stride %d: kept %d of %d tests)\n", k, n, n_tests);
+        n_tests = n;
+    }
     const char *glim = getenv("WUBU_GAUNTLET_LIMIT");
     if (glim && atoi(glim) > 0 && atoi(glim) < n_tests) {
         n_tests = atoi(glim);
