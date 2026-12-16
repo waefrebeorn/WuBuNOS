@@ -1773,36 +1773,48 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                         emit_byte(gen, 0x50);
                     }
                 }
-                /* Evaluate register args right-to-left to avoid clobbering */
-                for (int i = (n_args < 6 ? n_args - 1 : 5); i >= 0; i--) {
-                    /* Struct-by-value arg >8B: the callee expects a POINTER
-                     * (its param prologue deref-copies). Emit the address,
-                     * not the packed value. */
-                    HDType *arg_t = expr_static_type(gen, node->args[i]);
-                    /* Struct-by-value arg: always pass by address (the callee
-                     * does rep movsb to copy). This handles both small structs
-                     * (≤8B packed) and large structs uniformly. The stack layout
-                     * is cell-aligned (8B per member), so we must pass the address
-                     * and let the callee copy the right number of bytes. */
-                    if (arg_t && arg_t->kind == HD_TYPE_STRUCT) {
-                        emit_base_addr(gen, node->args[i]);
-                    } else {
-                        gen_expr(gen, node->args[i]);
-                    }
-                    switch (i) {
-                        case 0: emit_mov_rdi_rax(gen); break;  /* arg0 → rdi */
-                        case 1: /* mov rsi, rax: 48 89 C6 */
-                                emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC6); break;
-                        case 2: /* mov rdx, rax: 48 89 C2 */
-                                emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC2); break;
-                        case 3: /* mov rcx, rax: 48 89 C1 */
-                                emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
-                        case 4: /* mov r8, rax: 49 89 C0 */
-                                emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC0); break;
-                        case 5: /* mov r9, rax: 49 89 C1 */
-                                emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
-                    }
-                }
+if (nonident_callee) {
+    /* Non-ident callee: the callee pointer is parked on the stack and popped
+     * before the call; keep the original right-to-left register evaluation so
+     * that layout is undisturbed. */
+    for (int i = (n_args < 6 ? n_args - 1 : 5); i >= 0; i--) {
+        HDType *arg_t = expr_static_type(gen, node->args[i]);
+        if (arg_t && arg_t->kind == HD_TYPE_STRUCT) emit_base_addr(gen, node->args[i]);
+        else gen_expr(gen, node->args[i]);
+        switch (i) {
+            case 0: emit_mov_rdi_rax(gen); break;
+            case 1: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC6); break;
+            case 2: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC2); break;
+            case 3: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
+            case 4: emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC0); break;
+            case 5: emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
+        }
+    }
+} else {
+    /* IDENT callee: evaluate register args 0-5 into STACK slots (right-to-left
+     * push), then load them into rdi..r9 left-to-right (pops). Evaluating a
+     * nested call as an argument clobbers rdi..r9 during its own evaluation;
+     * staging results on the stack and loading the argument registers only at
+     * the end (plain pops, no nested calls) prevents a nested callee from
+     * clobbering the argument registers. */
+    for (int i = (n_args < 6 ? n_args - 1 : 5); i >= 0; i--) {
+        HDType *arg_t = expr_static_type(gen, node->args[i]);
+        if (arg_t && arg_t->kind == HD_TYPE_STRUCT) emit_base_addr(gen, node->args[i]);
+        else gen_expr(gen, node->args[i]);
+        emit_byte(gen, 0x50);  /* push rax: stage on stack */
+    }
+    for (int i = 0; i < (n_args < 6 ? n_args : 6); i++) {
+        emit_byte(gen, 0x58);  /* pop rax */
+        switch (i) {
+            case 0: emit_mov_rdi_rax(gen); break;
+            case 1: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC6); break;
+            case 2: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC2); break;
+            case 3: emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
+            case 4: emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC0); break;
+            case 5: emit_byte(gen, 0x49); emit_byte(gen, 0x89); emit_byte(gen, 0xC1); break;
+        }
+    }
+}
                 /* Get function address from callee (should be ident or function pointer) */
                 if (node->callee && node->callee->kind == HD_AST_IDENT) {
                     /* ELF link mode: emit `call rel32` (E8 + placeholder) and

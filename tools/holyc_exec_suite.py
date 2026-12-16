@@ -136,6 +136,8 @@ PROGRAMS = [
     ("switch numberless after explicit", "I64 f(I64 x){ switch(x){ case 10: return 100; case: return 200; case: return 300; default: return 0; } } I64 main(){ return f(10)*1+f(11)*10+f(12)+f(20); }", 2400),
     ("switch numberless after range", "I64 f(I64 x){ switch(x){ case 1...3: return 10; case: return 20; case: return 30; default: return 0; } } I64 main(){ return f(2)+f(4)*10+f(5)+f(9); }", 240),
     ("switch empty brackets", "I64 f(I64 x){ switch [] (x) { case 1: return 10; default: return 0; } } I64 main(){ return f(1)+f(2); }", 10),
+    ("nested call as arg", "I64 g(I64 a, I64 b){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(1,2), 5); }", 15),
+    ("nested call as arg0 3arg", "I64 g(I64 a, I64 b){return a+b;} I64 f(I64 a, I64 b, I64 c){return a*b*c;} I64 main(){ return f(g(1,2), 5, 99); }", 1485),
 ]
 
 
