@@ -83,3 +83,10 @@ tools/holyd_emit_elf
 tools/holyd_elf_run
 
 *.exe
+
+# scratch test harness (not repo source)
+_dtest/
+run_unrest
+run_old
+run_clean
+run
