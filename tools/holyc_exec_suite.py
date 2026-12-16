@@ -145,6 +145,9 @@ PROGRAMS = [
     ("nested call with hole", "I64 g(I64 a, I64 b=2){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(1,,), 5); }", 15),
     ("nested call with 2 holes", "I64 g(I64 a, I64 b=2, I64 c=3){return a+b+c;} I64 f(I64 x, I64 y){return x+y;} I64 main(){ return f(g(1,,), 10); }", 16),
     ("nested call trailing hole", "I64 g(I64 a, I64 b=2){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(1,), 5); }", 15),
+    ("default is a call", "I64 g(I64 x){return x+1;} I64 f(I64 x, I64 y=g(5)){return x+y;} I64 main(){ return f(1,); }", 7),
+    ("all defaults 0 args", "I64 f(I64 a=1, I64 b=2){return a+b;} I64 main(){ return f(); }", 3),
+    ("hole before call-default", "I64 g(I64 x){return x+1;} I64 f(I64 x, I64 y, I64 z=g(5)){return x+y+z;} I64 main(){ return f(1,2,,); }", 9),
 ]
 
 
