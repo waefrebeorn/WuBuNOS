@@ -205,6 +205,7 @@ int64_t hd_eval(const char *source) {
         return 0;
     }
 
+    hd_pad_default_args(ast);
     HDGen gen;
     hd_gen_init(&gen);
     /* hd_eval compiles a self-contained expression/block: each call is an
@@ -404,6 +405,8 @@ void *hd_compile_func(const char *source, const char *func_name) {
         hd_ast_free(ast);
         return NULL;
     }
+
+    hd_pad_default_args(ast);
 
     /* Collect all function declarations */
     HDASTNode *funcs[HD_MAX_FUNCTIONS];

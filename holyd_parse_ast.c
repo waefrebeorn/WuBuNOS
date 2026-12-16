@@ -17,6 +17,8 @@ HDASTNode *hd_ast_new(HDASTKind kind) {
 
 void hd_ast_free(HDASTNode *node) {
     if (!node) return;
+    if (node->kind == HD_AST_FUNC_DECL)
+        for (int i = 0; i < node->n_params; i++) hd_ast_free(node->param_defaults[i]);
     hd_ast_free(node->child);
     hd_ast_free(node->left);
     hd_ast_free(node->right);
@@ -54,6 +56,8 @@ HDASTNode *hd_ast_clone(const HDASTNode *n) {
     HDASTNode *c = (HDASTNode *)malloc(sizeof(HDASTNode));
     if (!c) return NULL;
     memcpy(c, n, sizeof(HDASTNode));   /* scalars, arrays, type pointers */
+    if (n->kind == HD_AST_FUNC_DECL)
+        for (int i = 0; i < n->n_params; i++) c->param_defaults[i] = hd_ast_clone(n->param_defaults[i]);
 
     c->child = hd_ast_clone(n->child);
     c->left = hd_ast_clone(n->left);
@@ -230,4 +234,84 @@ size_t hd_type_alloc_size(const HDType *t) {
         return (size_t)t->size * 8;
     size_t sz = hd_type_size(t);
     return sz > 0 ? sz : 8;
+}
+
+/* --- default-argument pre-pass ------------------------------------- */
+/* Walk the AST and, for every direct call to a user function that has
+ * default values and was given fewer args than parameters, append cloned
+ * default exprs so every parameter is supplied. Operates on the non-const
+ * AST BEFORE codegen (codegen sees a const node, so it must not mutate it).
+ * Clones are owned by the call node (freed with it); originals live in the
+ * FUNC_DECL. Only applies when every missing parameter has a default. */
+#define HDPD_MAXF 512
+
+static void hdpd_collect(HDASTNode *n, HDASTNode **fdef, int *fnpar, int *nfd) {
+    if (!n) return;
+    if (n->kind == HD_AST_FUNC_DECL && n->ident[0] && *nfd < HDPD_MAXF) {
+        fdef[*nfd] = n; fnpar[*nfd] = n->n_params; (*nfd)++;
+    }
+    hdpd_collect(n->child, fdef, fnpar, nfd);
+    hdpd_collect(n->left, fdef, fnpar, nfd);
+    hdpd_collect(n->right, fdef, fnpar, nfd);
+    hdpd_collect(n->cond, fdef, fnpar, nfd);
+    hdpd_collect(n->case_hi, fdef, fnpar, nfd);
+    hdpd_collect(n->then_branch, fdef, fnpar, nfd);
+    hdpd_collect(n->else_branch, fdef, fnpar, nfd);
+    hdpd_collect(n->init, fdef, fnpar, nfd);
+    hdpd_collect(n->callee, fdef, fnpar, nfd);
+    hdpd_collect(n->body, fdef, fnpar, nfd);
+    hdpd_collect(n->init_expr, fdef, fnpar, nfd);
+    hdpd_collect(n->update, fdef, fnpar, nfd);
+    for (int i = 0; i < n->n_stmts; i++) hdpd_collect(n->stmts[i], fdef, fnpar, nfd);
+    for (int i = 0; i < n->n_args; i++)  hdpd_collect(n->args[i], fdef, fnpar, nfd);
+    if (n->params) for (int i = 0; i < n->n_params; i++) hdpd_collect(n->params[i], fdef, fnpar, nfd);
+}
+
+static void hdpd_pad(HDASTNode *n, HDASTNode **fdef, int *fnpar, int nfd) {
+    if (!n) return;
+    if ((n->kind == HD_AST_FUNC_CALL || n->kind == HD_AST_CALL) && n->callee && n->callee->kind == HD_AST_IDENT) {
+        for (int fi = 0; fi < nfd; fi++) {
+            if (fdef[fi] && fdef[fi]->ident[0] && strcmp(fdef[fi]->ident, n->callee->ident) == 0) {
+                if (n->n_args < fnpar[fi]) {
+                    bool all_def = true;
+                    for (int i = n->n_args; i < fnpar[fi]; i++)
+                        if (!fdef[fi]->param_defaults[i]) { all_def = false; break; }
+                    if (all_def) {
+                        HDASTNode **na = realloc(n->args, (size_t)fnpar[fi] * sizeof(HDASTNode*));
+                        if (na) {
+                            n->args = na;
+                            for (int i = n->n_args; i < fnpar[fi]; i++)
+                                n->args[i] = hd_ast_clone(fdef[fi]->param_defaults[i]);
+                            n->n_args = fnpar[fi];
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    hdpd_pad(n->child, fdef, fnpar, nfd);
+    hdpd_pad(n->left, fdef, fnpar, nfd);
+    hdpd_pad(n->right, fdef, fnpar, nfd);
+    hdpd_pad(n->cond, fdef, fnpar, nfd);
+    hdpd_pad(n->case_hi, fdef, fnpar, nfd);
+    hdpd_pad(n->then_branch, fdef, fnpar, nfd);
+    hdpd_pad(n->else_branch, fdef, fnpar, nfd);
+    hdpd_pad(n->init, fdef, fnpar, nfd);
+    hdpd_pad(n->callee, fdef, fnpar, nfd);
+    hdpd_pad(n->body, fdef, fnpar, nfd);
+    hdpd_pad(n->init_expr, fdef, fnpar, nfd);
+    hdpd_pad(n->update, fdef, fnpar, nfd);
+    for (int i = 0; i < n->n_stmts; i++) hdpd_pad(n->stmts[i], fdef, fnpar, nfd);
+    for (int i = 0; i < n->n_args; i++)  hdpd_pad(n->args[i], fdef, fnpar, nfd);
+    if (n->params) for (int i = 0; i < n->n_params; i++) hdpd_pad(n->params[i], fdef, fnpar, nfd);
+}
+
+void hd_pad_default_args(HDASTNode *ast) {
+    if (!ast) return;
+    HDASTNode *fdef[HDPD_MAXF];
+    int fnpar[HDPD_MAXF];
+    int nfd = 0;
+    hdpd_collect(ast, fdef, fnpar, &nfd);
+    hdpd_pad(ast, fdef, fnpar, nfd);
 }

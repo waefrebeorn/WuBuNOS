@@ -316,6 +316,8 @@ struct HDFunction {
     char name[HD_MAX_IDENT_LEN];
     void *func_ptr;
     int n_params;
+    HDASTNode **param_defaults; /* borrowed pointer to the FUNC_DECL's inline
+                                * param_defaults array, valid during codegen */
     int is_variadic;    /* 1 if function has ... parameter (variadic) */
     HDType *ret_type;   /* declared return type (struct → sret-capable) */
     size_t code_size;   /* size of function body code (for ELF emission) */

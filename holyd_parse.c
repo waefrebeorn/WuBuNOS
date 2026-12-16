@@ -2497,6 +2497,7 @@ done_extern_params:
                     pt = ptr;
                 }
                 param_type_done:
+                if (match(p, HD_TOK_ASSIGN)) fn->param_defaults[fn->n_params] = parse_assign(p);
                 fn->param_types[fn->n_params] = pt;
                 strncpy(fn->param_names[fn->n_params], pname, HD_MAX_IDENT_LEN - 1);
                 fn->n_params++;
@@ -2611,12 +2612,13 @@ done_extern_params:
                         ptr2->kind = HD_TYPE_PTR; ptr2->base = inner2; ptr2->size = 8;
                         pt = ptr2;
                     }
+                    if (match(p, HD_TOK_ASSIGN)) fn->param_defaults[fn->n_params] = parse_assign(p);
                     fn->param_types[fn->n_params] = pt;
                     strncpy(fn->param_names[fn->n_params], pname, HD_MAX_IDENT_LEN - 1);
                     fn->n_params++;
                 }
             }
-done_params:
+        done_params:
         /* The void) shortcut (goto done_params) already consumed ')'.
          * For all other paths we still need to consume ')'. */
         if (!fn_params_void_consumed) {

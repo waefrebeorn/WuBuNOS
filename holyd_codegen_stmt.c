@@ -751,6 +751,7 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                     gen->functions[slot].code_size = gen->code_size - gen->elf_func_start;
                     gen->functions[slot].n_params = node->n_params;
                     gen->functions[slot].ret_type = node->type;
+                    gen->functions[slot].param_defaults = (HDASTNode **)node->param_defaults; /* borrowed; for default-arg padding */
                     gen->elf_func_offsets[slot] = gen->elf_func_start;
                     if (gen->elf_n_funcs < slot + 1) gen->elf_n_funcs = slot + 1;
                     gen->n_functions = slot + 1;
@@ -815,6 +816,7 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                     gen->functions[slot].code_size = func_body_size;
                     gen->functions[slot].n_params = node->n_params;
                     gen->functions[slot].ret_type = node->type;
+                    gen->functions[slot].param_defaults = (HDASTNode **)node->param_defaults; /* borrowed; for default-arg padding */
                     /* Capture this function's global RIP fixups AFTER the
                      * restore (the memcpy above reset the array). The body
                      * was compiled into a fresh code buffer starting at 0, so

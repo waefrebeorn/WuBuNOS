@@ -35,6 +35,7 @@ struct HDASTNode {
     char param_names[HD_MAX_PARAMS][HD_MAX_IDENT_LEN];
     HDType *param_types[HD_MAX_PARAMS];
     int n_params;
+    HDASTNode *param_defaults[HD_MAX_PARAMS]; /* For func_decl: default-value expr per param (NULL if none) */
     int is_variadic;           /* For func_decl: 1 if ... parameter */
     int is_knr;                /* For func_decl: 1 if K&R old-style definition */
 
@@ -77,6 +78,8 @@ struct HDASTNode {
 /* AST utilities */
 HDASTNode *hd_ast_new(HDASTKind kind);
 void hd_ast_free(HDASTNode *node);
+
+void hd_pad_default_args(HDASTNode *ast);
 HDASTNode *hd_ast_clone(const HDASTNode *node);   /* deep copy; needed by chained comparisons */
 void hd_ast_add_stmt(HDASTNode *block, HDASTNode *stmt);
 void hd_ast_add_arg(HDASTNode *call, HDASTNode *arg);
