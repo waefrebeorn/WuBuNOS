@@ -142,6 +142,9 @@ PROGRAMS = [
     ("nested 3-level", "I64 h(I64 a, I64 b){return a*b;} I64 g(I64 a, I64 b){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(h(1,2), 5), 99); }", 693),
     ("default in stack arg", "I64 f(I64 a,I64 b,I64 c,I64 d,I64 e,I64 f6,I64 g=200){return a+b+c+d+e+f6+g;} I64 main(){ return f(1,2,3,4,5,6); }", 221),
     ("hole in stack arg", "I64 f(I64 a,I64 b,I64 c,I64 d,I64 e,I64 f6=100,I64 g=200){return a+b+c+d+e+f6+g;} I64 main(){ return f(1,2,3,4,5,,7); }", 122),
+    ("nested call with hole", "I64 g(I64 a, I64 b=2){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(1,,), 5); }", 15),
+    ("nested call with 2 holes", "I64 g(I64 a, I64 b=2, I64 c=3){return a+b+c;} I64 f(I64 x, I64 y){return x+y;} I64 main(){ return f(g(1,,), 10); }", 16),
+    ("nested call trailing hole", "I64 g(I64 a, I64 b=2){return a+b;} I64 f(I64 x, I64 y){return x*y;} I64 main(){ return f(g(1,), 5); }", 15),
 ]
 
 
