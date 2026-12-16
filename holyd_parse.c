@@ -1830,17 +1830,31 @@ static HDASTNode *parse_stmt(HDParser *p) {
         HDASTNode *body = pnew(p, HD_AST_BLOCK);
         expect(p, HD_TOK_LBRACE);
         HDASTNode *current = NULL;   /* the case node being filled */
+        int last_case_val = 0; bool last_case_valid = false;  /* for numberless `case:` auto-increment */
         while (peek(p) != HD_TOK_RBRACE && peek(p) != HD_TOK_EOF) {
             if (match(p, HD_KW_CASE)) {
                 current = pnew(p, HD_AST_CASE);
-                current->cond = parse_expr(p);
-                /* HolyC range case: `case 0...7:` means LO <= value <= HI.
-                 * C has no such form, and without this the parser saw `0`,
-                 * failed to find ':', and hung in recovery -- 3 of TempleOS's
-                 * 475 .HC files hung the compiler on exactly this line. */
-                if (peek(p) == HD_TOK_ELLIPSIS) {
-                    advance(p);
-                    current->case_hi = parse_expr(p);
+                if (peek(p) == HD_TOK_COLON) {
+                    /* Numberless `case:` auto-increments to the next higher int
+                     * after the previous case (HolyC: "a no case number causes
+                     * next higher int case"). 0 if there was no previous case. */
+                    int val = last_case_valid ? last_case_val + 1 : 0;
+                    current->cond = pnew(p, HD_AST_INT_LIT);
+                    current->cond->int_val = val;
+                    current->case_hi = NULL;
+                    last_case_val = val; last_case_valid = true;
+                } else {
+                    current->cond = parse_expr(p);
+                    if (peek(p) == HD_TOK_ELLIPSIS) {
+                        advance(p);
+                        current->case_hi = parse_expr(p);
+                        /* last value for auto-increment = range HI (if literal) */
+                        if (current->case_hi && current->case_hi->kind == HD_AST_INT_LIT) {
+                            last_case_val = current->case_hi->int_val; last_case_valid = true;
+                        }
+                    } else if (current->cond && current->cond->kind == HD_AST_INT_LIT) {
+                        last_case_val = current->cond->int_val; last_case_valid = true;
+                    }
                 }
                 expect(p, HD_TOK_COLON);
                 current->body = pnew(p, HD_AST_BLOCK);

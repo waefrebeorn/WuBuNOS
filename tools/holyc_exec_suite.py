@@ -132,6 +132,9 @@ PROGRAMS = [
     ("default multi holes", "I64 f(I64 a=1, I64 b=2, I64 c=3, I64 d=4){ return a+b+c+d; } I64 main(){ return f(,,9,); }", 16),
     ("default hole call default", "I64 g(I64 v){ return v*2; } I64 f(I64 a, I64 b=g(5), I64 c){ return a+b+c; } I64 main(){ return f(1,,3); }", 14),
     ("default hole recursive self-call", "I64 f(I64 x, I64 y=2, I64 z=5){ if(z==0) return x*y; return f(x,,z-1); } I64 main(){ return f(3,2); }", 6),
+    ("switch numberless auto", "I64 f(I64 x){ switch(x){ case: return 0; case: return 1; case: return 2; default: return 9; } } I64 main(){ return f(0)*100+f(1)*10+f(2)+f(5); }", 21),
+    ("switch numberless after explicit", "I64 f(I64 x){ switch(x){ case 10: return 100; case: return 200; case: return 300; default: return 0; } } I64 main(){ return f(10)*1+f(11)*10+f(12)+f(20); }", 2400),
+    ("switch numberless after range", "I64 f(I64 x){ switch(x){ case 1...3: return 10; case: return 20; case: return 30; default: return 0; } } I64 main(){ return f(2)+f(4)*10+f(5)+f(9); }", 240),
 ]
 
 
