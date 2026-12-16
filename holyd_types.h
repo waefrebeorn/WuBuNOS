@@ -448,6 +448,37 @@ struct HDGen {
      * forward call can be recognised as "a function, address pending". */
     char pending_fn_names[HD_MAX_FUNCTIONS][HD_MAX_IDENT_LEN];
     int n_pending_fn_names;
+    /* ELF link mode (tools/holyd_emit_elf, non-boot): every function is
+     * generated into ONE code buffer and calls are `call rel32`
+     * placeholders patched to the final offsets, so helpers/recursion are
+     * real code in the image instead of JIT-only absolute addresses.
+     * When false the JIT path (per-function exec buffers, absolute
+     * addresses) is byte-for-byte unchanged. */
+    bool elf_link;
+    size_t elf_func_start;
+    size_t elf_func_offsets[HD_MAX_FUNCTIONS];
+    int elf_n_funcs;
+    struct { size_t patch_pos; char name[HD_MAX_IDENT_LEN]; } elf_calls[512];
+    int n_elf_calls;
+    /* Parallel function-signature table (name -> declared type), filled by
+     * the ELF emitter from the AST BEFORE codegen.  Needed because the
+     * freestanding ELF emitter generates main FIRST (offset 0) and helpers
+     * after, so while main is codegen'd gen->functions is still empty and a
+     * direct call to a helper has no known return type -- a double-returning
+     * callee was misclassified as int (cvtsi2sd instead of movq).  This is a
+     * copy of the signatures for lookups only; gen->functions is never
+     * pre-registered. */
+    char sig_names[HD_MAX_FUNCTIONS][HD_MAX_IDENT_LEN];
+    HDType *sig_fn[HD_MAX_FUNCTIONS];
+    int n_sigs;
+    /* Top-level AST block, set by the ELF driver before codegen so the
+     * codegen can emit module-level global initializers into main() after
+     * the prologue (see emit_global_inits). */
+    HDASTNode *top_level_ast;
+    /* When set, module-level VAR_DECL reserves .data + fills string arrays
+     * statically but skips the runtime init store (used by the ELF driver's
+     * pre-pass, which re-emits the init stores inside main()). */
+    bool skip_global_init;
 };
 
 /* -- Compiler struct (full definition) --------------------------------------- */

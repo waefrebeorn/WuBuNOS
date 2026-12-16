@@ -225,3 +225,30 @@ void hd_register_boot_runtime(HDGen *gen, uintptr_t serial_puts_addr) {
         gen->n_extern_funcs++;
     }
 }
+
+/* Freestanding syscall stubs for non-boot ELF emits (tools/holyd_emit_elf
+ * without --boot, and `holyd -emit-elf`).  hd_write_elf places real
+ * machine-code write(2)/exit(2) stubs at fixed VAs inside the image (see
+ * holyd_elf.c and the layout constants in holyd_codegen.h).  Registering them
+ * here makes the codegen emit direct calls to those addresses instead of
+ * treating `write` as an unresolved function-pointer variable and calling
+ * through a garbage pointer (#GP).  SysV ABI: write(fd,buf,n) in
+ * rdi/rsi/rdx with the byte count in rax; exit(n) in rdi, never returns. */
+void hd_register_freestanding_stubs(HDGen *gen) {
+    if (!gen) return;
+    static const struct { const char *name; uintptr_t addr; } stubs[] = {
+        { "write", (uintptr_t)HD_ELF_WRITE_STUB_VA },
+        { "Write", (uintptr_t)HD_ELF_WRITE_STUB_VA },
+        { "exit",  (uintptr_t)HD_ELF_EXIT_STUB_VA  },
+        { "Exit",  (uintptr_t)HD_ELF_EXIT_STUB_VA  },
+    };
+    for (size_t i = 0; i < sizeof(stubs) / sizeof(stubs[0]); i++) {
+        if (gen->n_extern_funcs >= 32) return;
+        gen->extern_funcs[gen->n_extern_funcs].c_name[0] = '\0';
+        strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, stubs[i].name,
+                HD_MAX_IDENT_LEN - 1);
+        gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+        gen->extern_funcs[gen->n_extern_funcs].func_addr = (void *)stubs[i].addr;
+        gen->n_extern_funcs++;
+    }
+}

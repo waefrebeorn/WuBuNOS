@@ -79,6 +79,17 @@ CASES = [
     ("suffix cast",      "{I64 x=5; x(I64);}", 5, "cast of an int is a no-op"),
     ("suffix cast deref","{I64 x=5; I64 *p=&x; *(p(I64 *));}", 5, "cast pointer, then deref"),
     ("suffix cast store","{I64 a[2]; a[0]=7; I64 *d=a; *d(I64 *)=9; a[0];}", 9, "write through a cast pointer"),
+
+    # --- HolyC-only operators/features from the language reference ---------
+    # backtick ` is exponentiation (highest precedence, above >> <<)
+    ("backtick power",    "2`3", 8, "` is exponentiation (2^3)"),
+    ("backtick power 10", "2`10", 1024, ""),
+    # ^^ is logical XOR (per HolyC docs); 0/1 operands agree with bitwise,
+    # but 5^^3 distinguishes: logical -> 0 (both true), bitwise -> 6.
+    ("logical xor T,T",   "1^^1", 0, "^^ logical XOR"),
+    ("logical xor T,F",   "1^^0", 1, ""),
+    ("logical xor F,F",   "0^^0", 0, ""),
+    ("logical xor 5,3",   "5^^3", 0, "logical: both nonzero -> 0 (bitwise would be 6)"),
 ]
 
 # (name, whole-program source, expected) -- compiled as a translation unit with
@@ -102,6 +113,9 @@ PROGRAMS = [
     ("chain in fn",       "I64 in02(I64 v){ return 0<=v<3; }\nI64 main(){ return in02(2)*10+in02(7); }\n", 10),
     # the MiniCompiler.HC idiom: *dst(I64 *)++ = i, i.e. store then advance.
     ("suffix cast idiom", "I64 main(){ I64 a[4]; a[0]=0; a[1]=0; I64 *d=a; *d(I64 *)++=4; *d=9; return a[0]*10+a[1]; }\n", 49),
+    ("default arg 1", "I64 f(I64 x, I64 y=10){ return x+y; } I64 main(){ return f(5); }", 15),
+    ("default arg 2", "I64 f(I64 x, I64 y=10){ return x+y; } I64 main(){ return f(5,100); }", 105),
+    ("default arg 3", "I64 f(I64 x, I64 y=2, I64 z=3){ return x+y+z; } I64 main(){ return f(1); }", 6),
 ]
 
 

@@ -106,6 +106,19 @@ static HDType *resolve_var_type(HDGen *gen, const char *name)
     return NULL;
 }
 
+/* Signature-table lookup: the ELF emitter fills this from the AST before
+ * codegen, so it is complete even while gen->functions is still empty
+ * (main is generated first in the freestanding ELF link path).  Returns the
+ * callee's declared type (function type or plain return type; callers unwrap
+ * HD_TYPE_FUNC). */
+static HDType *gen_fn_sig(HDGen *gen, const char *name)
+{
+    if (!name) return NULL;
+    for (int i = 0; i < gen->n_sigs; i++)
+        if (strcmp(gen->sig_names[i], name) == 0) return gen->sig_fn[i];
+    return NULL;
+}
+
 /* static type of an expression node: IDENT → symbol-table type; MEMBER →
  * the member's declared type; ARROW → pointee member type; INDEX → element
  * type; DEREF → pointee type. Used so nested access like q.p.x can resolve
@@ -160,21 +173,179 @@ HDType *expr_static_type(HDGen *gen, const HDASTNode *node)
             return NULL;
         }
         case HD_AST_FUNC_CALL: {
-            /* Static type of a call = the callee's declared return type.
-             * Look up the named function in the function table. This is what
-             * lets `f().a` (member access on a struct-return call) resolve
-             * the member's offset: expr_static_type(f().a) → int, but more
-             * importantly the MEMBER codegen needs f's struct ret_type to
-             * walk the base. */
-            if (node->callee && node->callee->kind == HD_AST_IDENT) {
-                for (int i = 0; i < gen->n_functions; i++)
-                    if (strcmp(gen->functions[i].name, node->callee->ident) == 0)
-                        return gen->functions[i].ret_type;
+                    /* Static type of a call = the callee's declared return type.
+                     * Look up the named function in the signature table first
+                     * (filled before codegen, so it works even when
+                     * gen->functions is still empty), then in gen->functions
+                     * (lets f().a resolve the member's offset). */
+                    if (node->callee && node->callee->kind == HD_AST_IDENT) {
+                        HDType *sig = gen_fn_sig(gen, node->callee->ident);
+                        if (sig) return sig;
+                        for (int i = 0; i < gen->n_functions; i++)
+                            if (strcmp(gen->functions[i].name, node->callee->ident) == 0)
+                                return gen->functions[i].ret_type;
+                    }
+                    return NULL;
+                }
+                default:
+                    return NULL;
             }
-            return NULL;
         }
-        default:
-            return NULL;
+
+        /* Is `n` a double (HD_TYPE_F64) expression?  Conservative: shapes this
+         * doesn't recognize return false and keep the old integer path. */
+        static bool expr_is_f64(HDGen *gen, const HDASTNode *n)
+        {
+            if (!n) return false;
+            switch (n->kind) {
+                case HD_AST_FLOAT_LIT: return true;
+                case HD_AST_INT_LIT:
+                case HD_AST_CHAR_LIT:
+                case HD_AST_BOOL_LIT:
+                    return false;
+                case HD_AST_IDENT: {
+                    HDType *t = resolve_var_type(gen, n->ident);
+                    return t && t->kind == HD_TYPE_F64;
+                }
+                case HD_AST_CAST:
+                    return n->type && n->type->kind == HD_TYPE_F64;
+                case HD_AST_NEG:
+                    /* unary minus on a double flips the sign bit in place, so the
+                     * expression keeps the operand's type (missing this made `-10.0`
+                     * and `x + (-1.0)` fall to the integer path). */
+                    return expr_is_f64(gen, n->child);
+                case HD_AST_ADD: case HD_AST_SUB: case HD_AST_MUL: case HD_AST_DIV:
+                    /* usual arithmetic conversions: either operand double -> double */
+                    return expr_is_f64(gen, n->left) || expr_is_f64(gen, n->right);
+                case HD_AST_MOD:
+                    return false;                             /* integer-only */
+                case HD_AST_ASSIGN:
+                case HD_AST_ADD_ASSIGN: case HD_AST_SUB_ASSIGN:
+                case HD_AST_MUL_ASSIGN: case HD_AST_DIV_ASSIGN:
+                case HD_AST_MOD_ASSIGN: case HD_AST_SHL_ASSIGN: case HD_AST_SHR_ASSIGN:
+                case HD_AST_AMP_ASSIGN: case HD_AST_PIPE_ASSIGN: case HD_AST_CARET_ASSIGN:
+                    /* an assignment has the LHS type */
+                    return expr_is_f64(gen, n->left);
+                case HD_AST_COMMA:
+                    return expr_is_f64(gen, n->right);
+                case HD_AST_TERNARY:
+                    /* both branches F64 for the bit-pattern select to be valid */
+                    return expr_is_f64(gen, n->then_branch) && expr_is_f64(gen, n->else_branch);
+                case HD_AST_FUNC_CALL: {
+                            /* Return type of a call.  n->type is usually NULL (the parser does
+                             * not attach it) and gen->functions may be empty while main is being
+                             * codegen'd in the freestanding ELF emitter (functions are registered
+                             * later), so the callee name -> function-table lookup is the reliable
+                             * source when the table is populated; fall back to n->type.  gen->
+                             * functions[].ret_type is the FUNCTION type, so descend to its return
+                             * type.  (Previously the function TYPE's own kind was compared to
+                             * HD_TYPE_F64, which was always false, so double-returning calls were
+                             * misclassified as int and cvtsi2sd'd instead of movq'd.) */
+                            if (n->type) {
+                                HDType *rt = (n->type->kind == HD_TYPE_FUNC) ? n->type->ret_type : n->type;
+                                if (rt && rt->kind == HD_TYPE_F64) return true;
+                            }
+                            if (n->callee && n->callee->kind == HD_AST_IDENT) {
+                                /* Signature table (filled by the emitter before
+                                 * codegen): authoritative for the callee's
+                                 * declared return type, and complete even when
+                                 * gen->functions is still empty (main generated
+                                 * first in the freestanding ELF link path). */
+                                HDType *ft = gen_fn_sig(gen, n->callee->ident);
+                                if (ft) {
+                                    HDType *rt = (ft->kind == HD_TYPE_FUNC) ? ft->ret_type : ft;
+                                    return rt && rt->kind == HD_TYPE_F64;
+                                }
+                            }
+                            if (n->callee && n->callee->kind == HD_AST_IDENT) {
+                                for (int i = 0; i < gen->n_functions; i++)
+                                    if (strcmp(gen->functions[i].name, n->callee->ident) == 0) {
+                                        HDType *ft = gen->functions[i].ret_type;
+                                        HDType *rt = (ft && ft->kind == HD_TYPE_FUNC) ? ft->ret_type : ft;
+                                        return rt && rt->kind == HD_TYPE_F64;
+                                    }
+                            }
+                            if (n->type) {
+                                HDType *rt = (n->type->kind == HD_TYPE_FUNC) ? n->type->ret_type : n->type;
+                                return rt && rt->kind == HD_TYPE_F64;
+                            }
+                            return false;
+                        }
+                case HD_AST_INDEX: case HD_AST_MEMBER: case HD_AST_ARROW: case HD_AST_DEREF: {
+                    HDType *t = expr_static_type(gen, n);
+                    return t && t->kind == HD_TYPE_F64;
+                }
+                default:
+                    return false;
+            }
+        }
+
+/* Would this binary expression be evaluated in double precision?  Either
+ * operand F64 (usual arithmetic conversions) — but pointer arithmetic stays
+ * integer. */
+static bool expr_pair_is_f64(HDGen *gen, const HDASTNode *l, const HDASTNode *r)
+{
+    if (!l || !r) return false;
+    HDType *lt = expr_static_type(gen, l);
+    HDType *rt = expr_static_type(gen, r);
+    if ((lt && (lt->kind == HD_TYPE_PTR || lt->kind == HD_TYPE_ARRAY)) ||
+        (rt && (rt->kind == HD_TYPE_PTR || rt->kind == HD_TYPE_ARRAY)))
+        return false;
+    return expr_is_f64(gen, l) || expr_is_f64(gen, r);
+}
+
+/* rax = left, rdi = right → SSE double op (0x58 add/0x5C sub/0x59 mul/
+ * 0x5E div), result bit pattern back in rax.  No cdqe: the value is 64-bit,
+ * not a 32-bit int that needs sign extension. */
+static void emit_fp_binop(HDGen *gen, uint8_t op, bool fpL, bool fpR)
+{
+    /* rax=left, rdi=right.  A double operand is a bit pattern (movq); an
+     * integer operand is a numeric value and must be converted with
+     * cvtsi2sd — its bit pattern is not its float value.  Usual arithmetic
+     * conversions: if either side is double, the integer side converts. */
+    if (fpL) emit_movq_xmm0_rax(gen);
+    else     emit_cvtsi2sd_xmm0_rax(gen);
+    if (fpR) emit_movq_xmm1_rdi(gen);
+    else     emit_cvtsi2sd_xmm1_rdi(gen);
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x0F); emit_byte(gen, op);
+    emit_byte(gen, 0xC1);           /* xmm0 = xmm0 op xmm1 */
+    emit_movq_rax_xmm0(gen);        /* rax = bits(result) */
+}
+
+/* rax = left, rdi = right → 0/1 in rax for a double comparison.
+ * comisd sets CF/ZF/PF for (left vs right) but leaves SF stale, so the
+ * setcc must use CF/ZF only (b/be/a/ae), never l/g/ge/le.  NaN is unordered
+ * (ZF=PF=CF=1): it is not <, <=, ==, > or >=, but it is !=. */
+static void emit_fp_cmp(HDGen *gen, int mode, bool fpL, bool fpR)
+{
+    if (fpL) emit_movq_xmm0_rax(gen);
+    else     emit_cvtsi2sd_xmm0_rax(gen);
+    if (fpR) emit_movq_xmm1_rdi(gen);
+    else     emit_cvtsi2sd_xmm1_rdi(gen);
+    emit_comisd_0_1(gen);
+    uint8_t base;
+    switch (mode) {
+        case 0: base = 0x94; break;   /* sete  (==)  */
+        case 1: base = 0x95; break;   /* setne (!=)  */
+        case 2: base = 0x92; break;   /* setb  (<)   */
+        case 3: base = 0x96; break;   /* setbe (<=)  */
+        case 4: base = 0x97; break;   /* seta  (>)   */
+        default: base = 0x93; break;  /* setae (>=)  */
+    }
+    emit_setcc(gen, base);           /* setcc al; movzx rax, al  -> 0/1 */
+    emit_byte(gen, 0x0F); emit_byte(gen, 0x9B); emit_byte(gen, 0xC2); /* setnp dl */
+    if (mode == 1) {
+        /* != is true when unequal OR unordered (NaN) */
+        emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB6);
+        emit_byte(gen, 0xCA);        /* movzx ecx, dl */
+        emit_byte(gen, 0x48); emit_byte(gen, 0x83); emit_byte(gen, 0xC1);
+        emit_byte(gen, 0x01);        /* xor ecx, 1 */
+        emit_byte(gen, 0x48); emit_byte(gen, 0x09); emit_byte(gen, 0xC8); /* or rax, rcx */
+    } else {
+        /* ordered AND the setcc result */
+        emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB6);
+        emit_byte(gen, 0xD2);        /* movzx edx, dl */
+        emit_byte(gen, 0x48); emit_byte(gen, 0x21); emit_byte(gen, 0xD0); /* and rax, rdx */
     }
 }
 
@@ -338,13 +509,20 @@ static int emit_lvalue_addr(HDGen *gen, const HDASTNode *node)
                 else if (bt->kind == HD_TYPE_ARRAY && bt->base)
                     scale = (hd_type_size(bt->base) > 1) ? (int)hd_type_size(bt->base) : 1;
             }
+            /* The base address is parked on the STACK, not in a register: the index
+             * expression may itself contain ++/-- (or any call), and those
+             * clobber rdi (the register this codegen uses as scratch for
+             * inc/dec). Parking the base in rdi and then evaluating the
+             * index produced an address built from the clobbered rdi
+             * (e.g. `msg[len++] = tmp[--n]` stored at 2*len). */
             emit_base_addr(gen, node->left); /* rax = &base (or ptr value) */
-            emit_mov_rdi_rax(gen);           /* rdi = base address */
-            gen_expr(gen, node->right);      /* rax = idx */
+            emit_byte(gen, 0x50);            /* push rax (base) */
+            gen_expr(gen, node->right);      /* rax = idx (may clobber rdi) */
             if (scale == 8) emit_byte(gen, 0x48), emit_byte(gen, 0xC1), emit_byte(gen, 0xE0), emit_byte(gen, 0x03);
             else if (scale == 4) emit_byte(gen, 0x48), emit_byte(gen, 0xC1), emit_byte(gen, 0xE0), emit_byte(gen, 0x02);
             else if (scale == 2) emit_byte(gen, 0x48), emit_byte(gen, 0xC1), emit_byte(gen, 0xE0), emit_byte(gen, 0x01);
-            /* rax = base + idx*scale: add rax, rdi */
+            emit_byte(gen, 0x5F);            /* pop rdi (base) */
+            /* rax = base + idx*scale */
             emit_byte(gen, 0x48); emit_byte(gen, 0x01); emit_byte(gen, 0xF8);
             return 1;
         }
@@ -458,6 +636,31 @@ static const char *hd_lvalue_ident(HDASTNode *n, HDType **cast_type) {
     return (n && n->kind == HD_AST_IDENT) ? n->ident : NULL;
 }
 
+/* Emit `lea rax, [rip+disp32]` pointing at a NUL-terminated string
+ * copied into gen->data (aligned to 8), and record the RIP-relative
+ * global patch. Shared by the STRING_LIT expression and by
+ * string-initialized arrays (which copy the bytes into a slot). */
+void emit_string_lit_addr(HDGen *gen, const char *s, size_t *out_off)
+{
+    size_t str_len = strlen(s);
+    size_t str_offset = gen->data_size;
+    for (size_t i = 0; i < str_len; i++)
+        emit_data_byte(gen, (uint8_t)s[i]);
+    emit_data_byte(gen, 0); /* null terminator */
+    /* Align to 8 bytes */
+    while (gen->data_size % 8 != 0)
+        emit_data_byte(gen, 0);
+    size_t s_patch = gen->code_size + 3;
+    emit_byte(gen, 0x48); emit_byte(gen, 0x8D); emit_byte(gen, 0x05);
+    emit_dword(gen, 0);
+    if (gen->n_global_patches < 128) {
+        gen->global_patches[gen->n_global_patches].code_patch_pos = s_patch;
+        gen->global_patches[gen->n_global_patches].global_offset = str_offset;
+        gen->n_global_patches++;
+    }
+    if (out_off) *out_off = str_offset;
+}
+
 int gen_expr(HDGen *gen, const HDASTNode *node) {
     if (!node) return 0;
 
@@ -487,32 +690,7 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
 
         case HD_AST_STRING_LIT:
             /* Store string in data section and emit pointer */
-            {
-                size_t str_len = strlen(node->str_val);
-                size_t str_offset = gen->data_size;
-                /* Emit string bytes + null terminator */
-                for (size_t i = 0; i < str_len; i++) {
-                    emit_data_byte(gen, (uint8_t)node->str_val[i]);
-                }
-                emit_data_byte(gen, 0); /* null terminator */
-                /* Align to 8 bytes */
-                while (gen->data_size % 8 != 0) {
-                    emit_data_byte(gen, 0);
-                }
-                /* lea rax, [rip + disp32] patched to .data RVA + str_offset.
-                 * (Previously: emit_mov_rax_imm64(gen, gen->data + str_offset) —
-                 * an ABSOLUTE HOST pointer that only worked in the live JIT;
-                 * across emit->map->run it read garbage. Same fix shape as the
-                 * array-to-pointer decay global case below.) */
-                size_t s_patch = gen->code_size + 3;
-                emit_byte(gen, 0x48); emit_byte(gen, 0x8D); emit_byte(gen, 0x05);
-                emit_dword(gen, 0);
-                if (gen->n_global_patches < 128) {
-                    gen->global_patches[gen->n_global_patches].code_patch_pos = s_patch;
-                    gen->global_patches[gen->n_global_patches].global_offset = str_offset;
-                    gen->n_global_patches++;
-                }
-            }
+            emit_string_lit_addr(gen, node->str_val, NULL);
             break;
 
         /* Identifiers  --  for now, look up in symbol table */
@@ -633,7 +811,14 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
         /* Negation */
         case HD_AST_NEG:
             gen_expr(gen, node->child);
-            emit_neg_rax(gen);
+            if (expr_is_f64(gen, node->child)) {
+                /* -double is a sign-bit flip: xor rax, 0x8000000000000000
+                 * (GPR, exact — no x87/softfloat needed). */
+                emit_mov_rdi_imm64(gen, (int64_t)0x8000000000000000ll);
+                emit_byte(gen, 0x48); emit_byte(gen, 0x31); emit_byte(gen, 0xF8); /* xor rax, rdi */
+            } else {
+                emit_neg_rax(gen);
+            }
             break;
 
         /* Logical NOT: test rax, rax; setz al; movzx rax, al */
@@ -996,9 +1181,10 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
          * since intermed. float arith isn't tracked as a distinct lane. */
         case HD_AST_CAST: {
             bool to_int = node->type && node->type->kind != HD_TYPE_F64;
-            bool from_f64 = node->child &&
-                (node->child->kind == HD_AST_FLOAT_LIT ||
-                 (node->child->type && node->child->type->kind == HD_TYPE_F64));
+            /* Walk the tree, not just child->type: binary nodes carry no
+             * type, so (int)(a+b) used to skip cvttsd2si and kept the raw
+             * F64 bit pattern. */
+            bool from_f64 = node->child && expr_is_f64(gen, node->child);
             gen_expr(gen, node->child);
             if (to_int && from_f64) emit_cvt_f64_to_i64(gen);
             else if (!to_int && !from_f64) emit_cvt_i64_to_f64(gen);
@@ -1039,13 +1225,15 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                 }
             }
             /* Evaluate base: for an array ident this is its ADDRESS (&x),
-             * for a pointer ident it's the pointer value. */
+             * for a pointer ident it's the pointer value. The base is
+             * parked on the stack (not rdi) because the index expression
+             * may contain ++/-- and clobber rdi -- same reason as the
+             * lvalue path above. */
             emit_base_addr(gen, node->left);
-            /* rax = base address */
-            emit_mov_rdi_rax(gen);  /* save base in rdi */
+            emit_byte(gen, 0x50);            /* push rax (base address) */
             /* Evaluate index expression */
             gen_expr(gen, node->right);
-            /* rax = index, rdi = base */
+            /* rax = index */
             if (scale == 8) {
                 /* Scale index by 8 (I64 size): shl rax, 3 */
                 emit_byte(gen, 0x48); emit_byte(gen, 0xC1); emit_byte(gen, 0xE0); emit_byte(gen, 0x03);
@@ -1054,32 +1242,33 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             } else if (scale == 2) {
                 emit_byte(gen, 0x48); emit_byte(gen, 0xC1); emit_byte(gen, 0xE0); emit_byte(gen, 0x01);
             }
-            /* Add to base: add rdi, rax */
-            emit_byte(gen, 0x48); emit_byte(gen, 0x01); emit_byte(gen, 0xC7);
-            /* Load from address with the element width (char arrays load a
-             * byte, int arrays load 8). Previously always loaded 8 bytes,
-             * so `"hi"[0]` returned 0x6968 (both chars packed) instead of
-             * 'h'=104. */
+            emit_byte(gen, 0x5F);            /* pop rdi (base) */
+            /* rax = base + index*scale */
+            emit_byte(gen, 0x48); emit_byte(gen, 0x01); emit_byte(gen, 0xF8);
+            /* Load from address (rax) with the element width (char arrays
+             * load a byte, int arrays load 8). Previously always loaded 8
+             * bytes, so `"hi"[0]` returned 0x6968 (both chars packed)
+             * instead of 'h'=104. */
             if (scale == 1) {
                 if (gen->hedge_loads)
-                    emit_prefetch_rdi(gen);
-                /* movzx rax, byte ptr [rdi]: 48 0F B6 07 */
-                emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB6); emit_byte(gen, 0x07);
+                    emit_prefetch_rax(gen);
+                /* movzx rax, byte ptr [rax]: 48 0F B6 00 */
+                emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB6); emit_byte(gen, 0x00);
             } else if (scale == 2) {
                 if (gen->hedge_loads)
-                    emit_prefetch_rdi(gen);
-                /* movzx rax, word ptr [rdi]: 48 0F B7 07 */
-                emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB7); emit_byte(gen, 0x07);
+                    emit_prefetch_rax(gen);
+                /* movzx rax, word ptr [rax]: 48 0F B7 00 */
+                emit_byte(gen, 0x48); emit_byte(gen, 0x0F); emit_byte(gen, 0xB7); emit_byte(gen, 0x00);
             } else if (scale == 4) {
                 if (gen->hedge_loads)
-                    emit_prefetch_rdi(gen);
-                /* mov rax, dword ptr [rdi]: 8B 07 */
-                emit_byte(gen, 0x8B); emit_byte(gen, 0x07);
+                    emit_prefetch_rax(gen);
+                /* mov rax, dword ptr [rax]: 8B 00 */
+                emit_byte(gen, 0x8B); emit_byte(gen, 0x00);
             } else {
                 if (gen->hedge_loads)
-                    emit_prefetch_rdi(gen);
-                /* mov rax, qword ptr [rdi]: 48 8B 07 */
-                emit_byte(gen, 0x48); emit_byte(gen, 0x8B); emit_byte(gen, 0x07);
+                    emit_prefetch_rax(gen);
+                /* mov rax, qword ptr [rax]: 48 8B 00 */
+                emit_byte(gen, 0x48); emit_byte(gen, 0x8B); emit_byte(gen, 0x00);
             }
             break;
         }
@@ -1095,12 +1284,17 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
          * non-commutative ops (SUB/DIV/MOD/SHR) — dropping it reverses
          * the operands (the 10-(3*2) = -4 bug the differential
          * harness caught on our own first fix). */
-        case HD_AST_ADD:
+        case HD_AST_ADD: {
+            bool fp = expr_pair_is_f64(gen, node->left, node->right);
             gen_expr(gen, node->left);
             emit_byte(gen, 0x50);              /* push rax (left) */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left restored) */
             emit_xchg_rax_rdi(gen);            /* rax=left, rdi=right */
+            if (fp) {
+                emit_fp_binop(gen, 0x58, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); /* addsd */
+                break;
+            }
             /* Pointer arithmetic: if left is a pointer/array, right is an
              * index scaled by the element size — so `x+1` = &x[1], not
              * &x[0]+1. (Scales rdi before the add; rax is the address.) */
@@ -1110,37 +1304,47 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             /* 32-bit overflow: cdqe for integer add (not pointer arithmetic) */
             if (escale_add <= 1) emit_cdqe(gen);
             break;
+        }
 
-        case HD_AST_SUB:
+        case HD_AST_SUB: {
+            bool fp = expr_pair_is_f64(gen, node->left, node->right);
             gen_expr(gen, node->left);
             emit_byte(gen, 0x50);              /* push rax (left) */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left restored) */
             emit_xchg_rax_rdi(gen);            /* rax=left, rdi=right */
+            if (fp) { emit_fp_binop(gen, 0x5C, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); break; }  /* subsd */
             int escale_sub = pointer_elem_scale(gen, node->left);
             if (escale_sub > 1) { scale_rdi(gen, escale_sub); }
             emit_sub_rax_rdi(gen);
             if (escale_sub <= 1) emit_cdqe(gen);
             break;
+        }
 
-        case HD_AST_MUL:
+        case HD_AST_MUL: {
+            bool fp = expr_pair_is_f64(gen, node->left, node->right);
             gen_expr(gen, node->left);
             emit_byte(gen, 0x50);              /* push rax (left) */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left restored) */
             emit_xchg_rax_rdi(gen);
+            if (fp) { emit_fp_binop(gen, 0x59, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); break; }  /* mulsd */
             emit_mul_rax_rdi(gen);
             /* No cdqe for mul — 64-bit result preserved */
             break;
+        }
 
-        case HD_AST_DIV:
+        case HD_AST_DIV: {
+            bool fp = expr_pair_is_f64(gen, node->left, node->right);
             gen_expr(gen, node->left);
             emit_byte(gen, 0x50);              /* push rax (left) */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left restored) */
             emit_xchg_rax_rdi(gen);
+            if (fp) { emit_fp_binop(gen, 0x5E, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); break; }  /* divsd */
             emit_div_rax_rdi(gen);
             break;
+        }
 
         case HD_AST_MOD:
             gen_expr(gen, node->left);
@@ -1209,14 +1413,20 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             emit_byte(gen, 0x48); emit_byte(gen, 0xD3); emit_byte(gen, 0xE8); /* shr rax, cl */
             break;
 
-        /* Comparison ops: cmp rax, rdi then setcc */
+        /* Comparison ops: doubles go through comisd (CF/ZF only — SF is left
+         * stale by the WEMU comisd, so l/g/ge/le would be wrong); integers
+         * keep cmp rax,rdi + setcc. */
         case HD_AST_EQ:
             gen_expr(gen, node->left); emit_byte(gen, 0x50); /* push left */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
             emit_xchg_rax_rdi(gen);
-            emit_cmp_rax_rdi(gen);
-            emit_setcc(gen, 0x94); /* sete */
+            if (expr_pair_is_f64(gen, node->left, node->right))
+                emit_fp_cmp(gen, 0, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* == (NaN false) */
+            else {
+                emit_cmp_rax_rdi(gen);
+                emit_setcc(gen, 0x94); /* sete */
+            }
             break;
 
         case HD_AST_NE:
@@ -1224,8 +1434,12 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
             emit_xchg_rax_rdi(gen);
-            emit_cmp_rax_rdi(gen);
-            emit_setcc(gen, 0x95); /* setne */
+            if (expr_pair_is_f64(gen, node->left, node->right))
+                emit_fp_cmp(gen, 1, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* != (NaN true) */
+            else {
+                emit_cmp_rax_rdi(gen);
+                emit_setcc(gen, 0x95); /* setne */
+            }
             break;
 
         case HD_AST_LT:
@@ -1233,8 +1447,12 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
             emit_xchg_rax_rdi(gen);
-            emit_cmp_rax_rdi(gen);
-            emit_setcc(gen, 0x9C); /* setl */
+            if (expr_pair_is_f64(gen, node->left, node->right))
+                emit_fp_cmp(gen, 2, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* < */
+            else {
+                emit_cmp_rax_rdi(gen);
+                emit_setcc(gen, 0x9C); /* setl */
+            }
             break;
 
         case HD_AST_LE:
@@ -1242,11 +1460,23 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
             emit_xchg_rax_rdi(gen);
-            emit_cmp_rax_rdi(gen);
-            emit_setcc(gen, 0x9E); /* setle */
+            if (expr_pair_is_f64(gen, node->left, node->right))
+                emit_fp_cmp(gen, 3, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* <= */
+            else {
+                emit_cmp_rax_rdi(gen);
+                emit_setcc(gen, 0x9E); /* setle */
+            }
             break;
 
         case HD_AST_GT: {
+            if (expr_pair_is_f64(gen, node->left, node->right)) {
+                gen_expr(gen, node->left); emit_byte(gen, 0x50); /* push left */
+                gen_expr(gen, node->right);
+                emit_byte(gen, 0x5F);              /* pop rdi (left) */
+                emit_xchg_rax_rdi(gen);
+                emit_fp_cmp(gen, 4, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* > */
+                break;
+            }
             HDType *lt = expr_static_type(gen, node->left);
             bool l_unsigned = lt && (lt->kind == HD_TYPE_U8 || lt->kind == HD_TYPE_U16 || lt->kind == HD_TYPE_U32 || lt->kind == HD_TYPE_U64);
             HDType *rt = expr_static_type(gen, node->right);
@@ -1266,8 +1496,12 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
             emit_xchg_rax_rdi(gen);
-            emit_cmp_rax_rdi(gen);
-            emit_setcc(gen, 0x9D); /* setge */
+            if (expr_pair_is_f64(gen, node->left, node->right))
+                emit_fp_cmp(gen, 5, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right));           /* >= */
+            else {
+                emit_cmp_rax_rdi(gen);
+                emit_setcc(gen, 0x9D); /* setge */
+            }
             break;
 
         /* Logical AND with short-circuit and proper backpatching:
@@ -1430,12 +1664,13 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                 emit_byte(gen, 0x5F);                 /* pop rdi */
                 emit_xchg_rax_rdi(gen);               /* rax=left, rdi=right */
                 /* rax op= rdi */
+                bool fp = expr_pair_is_f64(gen, node->left, node->right);
                 switch (node->kind) {
-                    case HD_AST_ADD_ASSIGN:     emit_add_rax_rdi(gen); break;
-                    case HD_AST_SUB_ASSIGN:     emit_sub_rax_rdi(gen); break;
-                    case HD_AST_MUL_ASSIGN:     emit_mul_rax_rdi(gen); break;
-                    case HD_AST_DIV_ASSIGN:     emit_div_rax_rdi(gen); break;
-                    case HD_AST_MOD_ASSIGN:     emit_mod_rax_rdi(gen); break;
+                    case HD_AST_ADD_ASSIGN: if (fp) emit_fp_binop(gen, 0x58, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); else emit_add_rax_rdi(gen); break;
+                    case HD_AST_SUB_ASSIGN: if (fp) emit_fp_binop(gen, 0x5C, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); else emit_sub_rax_rdi(gen); break;
+                    case HD_AST_MUL_ASSIGN: if (fp) emit_fp_binop(gen, 0x59, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); else emit_mul_rax_rdi(gen); break;
+                    case HD_AST_DIV_ASSIGN: if (fp) emit_fp_binop(gen, 0x5E, expr_is_f64(gen, node->left), expr_is_f64(gen, node->right)); else emit_div_rax_rdi(gen); break;
+                    case HD_AST_MOD_ASSIGN: emit_mod_rax_rdi(gen); break;
                     case HD_AST_SHL_ASSIGN:     emit_shl_rax_rdi(gen); break;
                     case HD_AST_SHR_ASSIGN:     emit_shr_rax_rdi(gen); break;
                     case HD_AST_AMP_ASSIGN:     emit_and_rax_rdi(gen); break;
@@ -1506,6 +1741,32 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
                 }
                 /* Get function address from callee (should be ident or function pointer) */
                 if (node->callee && node->callee->kind == HD_AST_IDENT) {
+                    /* ELF link mode: emit `call rel32` (E8 + placeholder) and
+                     * record the target name; the emitter patches it once
+                     * every function body is laid out. This covers calls to
+                     * functions defined later (forward) and self-recursion,
+                     * which have no code address yet. In JIT mode the
+                     * per-function exec buffers make absolute addresses
+                     * valid, so this path is ELF-only. */
+                    if (gen->elf_link) {
+                        bool is_fn = false;
+                        for (int i = 0; i < gen->n_functions; i++)
+                            if (strcmp(gen->functions[i].name, node->callee->ident) == 0) { is_fn = true; break; }
+                        if (!is_fn)
+                            for (int i = 0; i < gen->n_pending_fn_names; i++)
+                                if (strcmp(gen->pending_fn_names[i], node->callee->ident) == 0) { is_fn = true; break; }
+                        if (is_fn && gen->n_elf_calls < 512) {
+                            size_t pos = gen->code_size;
+                            emit_byte(gen, 0xE8);        /* call rel32 */
+                            emit_dword(gen, 0);         /* placeholder disp32 */
+                            gen->elf_calls[gen->n_elf_calls].patch_pos = pos + 1;
+                            strncpy(gen->elf_calls[gen->n_elf_calls].name,
+                                    node->callee->ident, HD_MAX_IDENT_LEN - 1);
+                            gen->elf_calls[gen->n_elf_calls].name[HD_MAX_IDENT_LEN - 1] = '\0';
+                            gen->n_elf_calls++;
+                            break;   /* args already in place; call emitted */
+                        }
+                    }
                     /* Look up function in function table */
                     void *func_addr = NULL;
                     /* hd_compile_func pre-registers every name with func_ptr

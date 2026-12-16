@@ -172,6 +172,73 @@ void emit_cvt_i64_to_f64(HDGen *gen) {
     emit_byte(gen, 0x7E); emit_byte(gen, 0xC0);              /* movq rax, xmm0 */
 }
 
+/* ====================================================================
+ * FLOATING-POINT (double) SSE EMISSION
+ * ====================================================================
+ * Doubles live in GPRs as 64-bit bit patterns, so an F64 binary op moves
+ * the operands (rax = left, rdi = right) into xmm0/xmm1 with movq, runs
+ * the scalar SSE2 double op, and moves the result back to rax.  These are
+ * the encodings WEMU executes (wemu_sse.c): movq xmm,r/m64 is F3 0F 7E,
+ * movq r/m64,xmm is 66 0F 7E, the scalar double arith ops are F2 0F 58/5C/
+ * 59/5E with ModRM C1 (xmm0 = xmm0 op xmm1), and comisd is 66 0F 2E.
+ * No x87 and no softfloat helper call is involved.
+ */
+void emit_movq_xmm0_rax(HDGen *gen) {
+    emit_byte(gen, 0xF3); emit_byte(gen, 0x48); emit_byte(gen, 0x0F);
+    emit_byte(gen, 0x7E); emit_byte(gen, 0xC0);   /* movq xmm0, rax */
+}
+
+void emit_movq_xmm1_rdi(HDGen *gen) {
+    emit_byte(gen, 0xF3); emit_byte(gen, 0x48); emit_byte(gen, 0x0F);
+    emit_byte(gen, 0x7E); emit_byte(gen, 0xCF);   /* movq xmm1, rdi */
+}
+
+void emit_movq_rax_xmm0(HDGen *gen) {
+    emit_byte(gen, 0x66); emit_byte(gen, 0x48); emit_byte(gen, 0x0F);
+    emit_byte(gen, 0x7E); emit_byte(gen, 0xC0);   /* movq rax, xmm0 */
+}
+
+void emit_addsd_0_1(HDGen *gen) {
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x0F); emit_byte(gen, 0x58); emit_byte(gen, 0xC1);
+}
+
+void emit_subsd_0_1(HDGen *gen) {
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x0F); emit_byte(gen, 0x5C); emit_byte(gen, 0xC1);
+}
+
+void emit_mulsd_0_1(HDGen *gen) {
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x0F); emit_byte(gen, 0x59); emit_byte(gen, 0xC1);
+}
+
+void emit_divsd_0_1(HDGen *gen) {
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x0F); emit_byte(gen, 0x5E); emit_byte(gen, 0xC1);
+}
+
+void emit_comisd_0_1(HDGen *gen) {
+    emit_byte(gen, 0x66); emit_byte(gen, 0x0F); emit_byte(gen, 0x2E); emit_byte(gen, 0xC1);
+}
+
+/* Integer (GPR) -> double conversion for the mixed int/double FP paths.
+ * Stack round-trip (push; cvtsi2sd xmmN, [rsp]; add rsp,8) — the same
+ * encoding the existing emit_cvt_i64_to_f64 uses and WEMU executes
+ * reliably.  Result is the double bit pattern in xmmN (low 64 bits; the
+ * scalar ops below only read the low 64). */
+void emit_cvtsi2sd_xmm0_rax(HDGen *gen) {
+    emit_byte(gen, 0x50);                          /* push rax */
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x48); emit_byte(gen, 0x0F);
+    emit_byte(gen, 0x2A); emit_byte(gen, 0x04); emit_byte(gen, 0x24);
+    emit_byte(gen, 0x48); emit_byte(gen, 0x83); emit_byte(gen, 0xC4);
+    emit_byte(gen, 0x08);                          /* add rsp, 8 */
+}
+
+void emit_cvtsi2sd_xmm1_rdi(HDGen *gen) {
+    emit_byte(gen, 0x57);                          /* push rdi */
+    emit_byte(gen, 0xF2); emit_byte(gen, 0x48); emit_byte(gen, 0x0F);
+    emit_byte(gen, 0x2A); emit_byte(gen, 0x0C); emit_byte(gen, 0x24);
+    emit_byte(gen, 0x48); emit_byte(gen, 0x83); emit_byte(gen, 0xC4);
+    emit_byte(gen, 0x08);                          /* add rsp, 8 */
+}
+
 /* emit_cdqe: truncate rax to 32-bit signed and sign-extend back to 64-bit.
  * Encodes as: 48 63 C0  (cdqe /.movsxd rax, eax)
  * This gives 32-bit overflow wraparound for integer arithmetic. */

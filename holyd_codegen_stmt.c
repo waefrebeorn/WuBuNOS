@@ -5,6 +5,56 @@
 
 #include "holyd_codegen_internal.h"
 
+/* Emit runtime initializers for module-level globals into the current code
+ * buffer (called inside main() after the prologue, so the entry trampoline
+ * runs them before main's body).  String-array globals are filled statically
+ * in .data by the pre-pass and are skipped here.  Mirrors the module-level
+ * VAR_DECL init store at holyd_codegen_stmt.c:387-401 but looks the global
+ * offset up in gen.symbols (populated by the pre-pass) instead of re-reserving. */
+static void emit_global_inits(HDGen *gen, HDASTNode *top) {
+    if (!top || top->kind != HD_AST_BLOCK) return;
+    for (int i = 0; i < top->n_stmts; i++) {
+        HDASTNode *s = top->stmts[i];
+        if (s->kind != HD_AST_VAR_DECL || !s->init) continue;
+        /* skip string arrays (filled statically in .data by the pre-pass) */
+        if (s->init->kind == HD_AST_STRING_LIT && s->type && s->type->kind == HD_TYPE_ARRAY)
+            continue;
+        int global_offset = -1;
+        for (int j = 0; j < gen->symbols.n_locals; j++)
+            if (s->ident && strcmp(gen->symbols.locals[j].name, s->ident) == 0 &&
+                gen->symbols.locals[j].stack_offset < 0) {
+                global_offset = -(gen->symbols.locals[j].stack_offset) - 1;
+                break;
+            }
+        if (global_offset < 0) continue;
+        HDType *decl_t = s->type;
+        HDType *init_t = expr_static_type(gen, s->init);
+        bool decay = decl_t && decl_t->kind == HD_TYPE_PTR && init_t && init_t->kind == HD_TYPE_ARRAY;
+        if (decay) emit_base_addr(gen, s->init);
+        else       gen_expr(gen, s->init);
+        /* Store rax truncated to the global's own width.  A full qword store
+         * would clobber the high half of a neighbouring 4-byte global now
+         * that these stores actually execute in main().  This codebase holds
+         * float/double values as bit patterns in rax (constants via movabs,
+         * computed results via movq rax,xmm0), so the plain width-truncated
+         * integer store is correct for F32/F64 too -- an SSE store here would
+         * read stale xmm0 (the constant is in rax, not xmm0). */
+        int gsz = decl_t ? (int)hd_type_size(decl_t) : 8;
+        if (gsz < 1) gsz = 8;
+        if (gsz >= 8)      { emit_byte(gen,0x48); emit_byte(gen,0x89); emit_byte(gen,0x05); }
+        else if (gsz == 4) { emit_byte(gen,0x89); emit_byte(gen,0x05); }
+        else if (gsz == 2) { emit_byte(gen,0x66); emit_byte(gen,0x89); emit_byte(gen,0x05); }
+        else               { emit_byte(gen,0x88); emit_byte(gen,0x05); }
+        size_t disp_pos = gen->code_size;
+        emit_dword(gen, 0);
+        if (gen->n_global_patches < 128) {
+            gen->global_patches[gen->n_global_patches].code_patch_pos = disp_pos;
+            gen->global_patches[gen->n_global_patches].global_offset = global_offset;
+            gen->n_global_patches++;
+        }
+    }
+}
+
 /* ====================================================================
  * CODE GEN INIT
  * ==================================================================== */
@@ -45,6 +95,18 @@ void hd_gen_init(HDGen *gen) {
 /* ====================================================================
  * STATEMENT GENERATION
  * ==================================================================== */
+
+/* Is `name` registered as an extern C symbol in this codegen context?
+ * Used by the FUNC_DECL path to skip bodyless prototypes for such names:
+ * a prototype has no body, and creating an empty function entry would
+ * register an address the final image doesn't contain (so the call would
+ * jump to a JIT buffer that isn't in the ELF). */
+static int gen_name_is_registered_extern(HDGen *gen, const char *name) {
+    if (!gen || !name) return 0;
+    for (int i = 0; i < gen->n_extern_funcs; i++)
+        if (strcmp(gen->extern_funcs[i].c_name, name) == 0) return 1;
+    return 0;
+}
 
 int gen_stmt(HDGen *gen, const HDASTNode *node) {
     if (!node) return 0;
@@ -320,7 +382,20 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         gen->symbols.n_locals++;
                     }
 
-                    if (node->init) {
+                    /* String-initialized global array (`U8 g[] = "XYZ"`): the bytes
+                     * were reserved above; fill them in. (The old path stored
+                     * the literal's ADDRESS as the global's value, so reads
+                     * got a pointer instead of the string.) */
+                    if (node->init &&
+                        node->init->kind == HD_AST_STRING_LIT &&
+                        node->type && node->type->kind == HD_TYPE_ARRAY) {
+                        size_t str_len = strlen(node->init->str_val);
+                        size_t cap = (size_t)hd_type_alloc_size(node->type);
+                        if (cap == 0 || cap > str_len + 1) cap = str_len + 1;
+                        for (size_t i = 0; i < cap; i++)
+                            gen->data[global_offset + i] = (i < str_len)
+                                ? (uint8_t)node->init->str_val[i] : 0;
+                    } else if (node->init) {
                         HDType *decl_t = node->type;
                         HDType *init_t = expr_static_type(gen, node->init);
                         bool is_brace = (node->init->kind == HD_AST_COMPOUND_LITERAL ||
@@ -408,10 +483,29 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         gen->symbols.n_locals++;
                     }
                     if (node->init) {
-                        /* Handle braced initializer {e0, e1, ...} for arrays/structs.
-                         * Each element is evaluated and stored at consecutive offsets
-                         * from the array's stack address. */
-                        if (node->init->kind == HD_AST_BRACE_INIT) {
+                        /* String-initialized array (`U8 c[] = "XYZ"`): copy
+                         * the literal's bytes (including the NUL) into the
+                         * array slot. Without this the codegen stored the
+                         * literal's ADDRESS in the slot, so write(1,c,4)
+                         * printed pointer bytes instead of the string. */
+                        if (node->init->kind == HD_AST_STRING_LIT &&
+                            node->type && node->type->kind == HD_TYPE_ARRAY) {
+                            size_t str_len = strlen(node->init->str_val);
+                            size_t cap = (size_t)hd_type_alloc_size(node->type);
+                            if (cap == 0 || cap > str_len + 1) cap = str_len + 1;
+                            /* lea rax, [rbp - offset] (dest); mov rdi, rax */
+                            emit_byte(gen, 0x48); emit_byte(gen, 0x8D); emit_byte(gen, 0x85);
+                            emit_dword(gen, (uint32_t)(-(int32_t)offset & 0xFFFFFFFF));
+                            emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC7);
+                            /* rax = &literal in .data ; mov rsi, rax */
+                            emit_string_lit_addr(gen, node->init->str_val, NULL);
+                            emit_byte(gen, 0x48); emit_byte(gen, 0x89); emit_byte(gen, 0xC6);
+                            /* mov rcx, cap */
+                            emit_byte(gen, 0x48); emit_byte(gen, 0xC7); emit_byte(gen, 0xC1);
+                            emit_dword(gen, (uint32_t)cap);
+                            /* rep movsb */
+                            emit_rep_movsb(gen);
+                        } else if (node->init->kind == HD_AST_BRACE_INIT) {
                             int elem_size = 8;
                             if (node->type && node->type->base)
                                 elem_size = (int)hd_type_size(node->type->base);
@@ -457,6 +551,22 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
             break;
 
         case HD_AST_FUNC_DECL:
+                        /* Prototype (`int foo();` -- body == NULL) naming a
+                         * registered extern: there is no body to emit and no
+                         * function slot to create.  Emitting an empty body
+                         * would register a JIT address that the ELF image
+                         * doesn't contain, so the call would jump to garbage
+                         * instead of the extern (this is what broke
+                         * write()/exit() when the app declared the
+                         * prototype).  Skip it; the call site falls through
+                         * to the extern registration. */
+                        if (node->body == NULL && gen_name_is_registered_extern(gen, node->ident))
+                            break;
+                        /* ELF link mode: generate the body into the SHARED code
+                         * buffer (no per-function swap/copy) and record its
+                         * offset; the emitter patches rel32 calls and global
+                         * fixups against the final layout. */
+                        if (gen->elf_link) gen->elf_func_start = gen->code_size;
                         /* Generate function body and save function pointer */
                         /* Save current code state */
                         uint8_t *saved_code = gen->code;
@@ -468,9 +578,11 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         HDFunction saved_functions[HD_MAX_FUNCTIONS];
                         memcpy(saved_functions, gen->functions, sizeof(HDFunction) * HD_MAX_FUNCTIONS);
           
+                        if (!gen->elf_link) {
                         gen->code = NULL;
                         gen->code_size = 0;
                         gen->code_cap = 0;
+                        }
                         /* Reset symbols BUT keep module-level globals (the
                          * entries with stack_offset <= 0, i.e. negative =
                          * data-section). Previously the whole table was
@@ -495,8 +607,17 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                         gen->n_self_call_patches = 0;
                         int fwd_before = gen->n_fwd_calls;   /* calls made in this body */
                         gen->module_scope = false;  /* body vars are locals again */
-           
+
                         emit_prologue(gen);
+                        /* Module-level global initializers must run before
+                         * main's body.  In the ELF-link path the pre-pass only
+                         * reserved .data and discarded the scratch init stores,
+                         * so emit them here.  Boot mode emits them inline in
+                         * source order, so skip it (gen->elf_link) to avoid
+                         * double-initializing. */
+                        if (gen->elf_link && gen->top_level_ast && node->ident &&
+                            strcmp(node->ident, "main") == 0)
+                            emit_global_inits(gen, gen->top_level_ast);
            
                         /* Add function parameters to symbol table before compiling body */
             for (int i = 0; i < node->n_params; i++) {
@@ -617,6 +738,26 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
             if (node->type && node->type->kind == HD_TYPE_VOID)
                 emit_byte(gen, 0x31); emit_byte(gen, 0xC0);   /* xor eax, eax */
             emit_epilogue(gen);
+
+            if (gen->elf_link) {
+                /* Record this function's offset/size in the shared buffer.
+                 * Global patches stay in gen->global_patches with absolute
+                 * positions (no rollback), so the emitter can patch them
+                 * against the final code size. */
+                int slot = gen->n_functions;
+                if (slot < HD_MAX_FUNCTIONS) {
+                    strncpy(gen->functions[slot].name, node->ident, HD_MAX_IDENT_LEN - 1);
+                    gen->functions[slot].name[HD_MAX_IDENT_LEN - 1] = '\0';
+                    gen->functions[slot].code_size = gen->code_size - gen->elf_func_start;
+                    gen->functions[slot].n_params = node->n_params;
+                    gen->functions[slot].ret_type = node->type;
+                    gen->elf_func_offsets[slot] = gen->elf_func_start;
+                    if (gen->elf_n_funcs < slot + 1) gen->elf_n_funcs = slot + 1;
+                    gen->n_functions = slot + 1;
+                }
+                gen->symbols = saved_symbols;
+                break;
+            }
 
             /* Allocate executable memory for this function */
             if (gen->code_size > 0 && gen->n_functions < HD_MAX_FUNCTIONS) {

@@ -97,6 +97,34 @@ void hd_register_holyd_runtime(HDGen *gen);
  * routine's final virtual address (HD_ELF_BASE_ADDR + HD_SERIAL_PUTS_OFF). */
 #define HD_ELF_BASE_ADDR   0x400000u
 #define HD_SERIAL_PUTS_OFF 0x6000u
+
+/* -- Freestanding ELF image layout (non-boot hd_write_elf) --------------------
+ * hd_write_elf lays an image out as:
+ *   [ELF hdr 64][PHDR 56][_start trampoline + freestanding syscall stubs]
+ *   [user code (main)][data]
+ * The trampoline is 15 bytes (_start) followed by the freestanding stubs at
+ * fixed offsets, so the codegen can call them by absolute VA:
+ *   +15  write(2): mov eax,1; syscall; ret      (args rdi/rsi/rdx)
+ *   +23  exit(2):  mov eax,60; syscall; ret     (never returns)
+ *   +31  pad
+ * Both hd_write_elf and the codegen include this header so the offsets cannot
+ * drift.  Only valid for non-boot ELF images; the boot image uses its own
+ * serial_puts at HD_SERIAL_PUTS_OFF and hd_register_boot_runtime.
+ */
+#define HD_ELF_HDR_SIZE          64u
+#define HD_ELF_PHDR_SIZE         56u
+#define HD_ELF_TRAMPOLINE_SIZE   32u   /* 15 trampoline + 8 write + 8 exit + 1 pad */
+#define HD_ELF_CODE_OFF          (HD_ELF_HDR_SIZE + HD_ELF_PHDR_SIZE + HD_ELF_TRAMPOLINE_SIZE)
+#define HD_ELF_CODE_VA           (HD_ELF_BASE_ADDR + HD_ELF_CODE_OFF)
+#define HD_ELF_WRITE_STUB_OFF    (HD_ELF_HDR_SIZE + HD_ELF_PHDR_SIZE + 15u)
+#define HD_ELF_EXIT_STUB_OFF     (HD_ELF_WRITE_STUB_OFF + 8u)
+#define HD_ELF_WRITE_STUB_VA     (HD_ELF_BASE_ADDR + HD_ELF_WRITE_STUB_OFF)
+#define HD_ELF_EXIT_STUB_VA      (HD_ELF_BASE_ADDR + HD_ELF_EXIT_STUB_OFF)
+
+/* Register write/Write/exit/Exit as calls to the freestanding stubs that
+ * hd_write_elf emits inside the image.  Call only for non-boot ELF emits:
+ * the stub bytes exist in that image, not in a JIT buffer or a boot image. */
+void hd_register_freestanding_stubs(HDGen *gen);
 void hd_register_boot_runtime(HDGen *gen, uintptr_t serial_puts_addr);
 
 /* High-level compile/execute */

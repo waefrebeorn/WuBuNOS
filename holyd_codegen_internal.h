@@ -76,6 +76,24 @@ void emit_global_store_rax(HDGen *gen, size_t global_offset);
 void emit_mov_rdi_imm64(HDGen *gen, int64_t val);
 void emit_cvt_f64_to_i64(HDGen *gen);
 void emit_cvt_i64_to_f64(HDGen *gen);
+
+/* -- Floating-point (double) SSE emission -----------------------------
+ * Doubles are carried in GPRs as 64-bit bit patterns (rax), so F64
+ * arithmetic moves the operands into xmm0/xmm1 with movq, runs the scalar
+ * SSE2 double op, and moves the result back to rax.  WEMU implements all
+ * of these encodings (wemu_sse.c: movq F3 0F 7E / 66 0F 7E, scalar
+ * addsd/subsd/mulsd/divsd F2 0F 58/5C/59/5E, comisd 66 0F 2E). */
+void emit_movq_xmm0_rax(HDGen *gen);   /* movq xmm0, rax   */
+void emit_movq_xmm1_rdi(HDGen *gen);   /* movq xmm1, rdi   */
+void emit_movq_rax_xmm0(HDGen *gen);   /* movq rax, xmm0   */
+void emit_addsd_0_1(HDGen *gen);       /* addsd xmm0, xmm1 */
+void emit_subsd_0_1(HDGen *gen);       /* subsd xmm0, xmm1 */
+void emit_mulsd_0_1(HDGen *gen);       /* mulsd xmm0, xmm1 */
+void emit_divsd_0_1(HDGen *gen);       /* divsd xmm0, xmm1 */
+void emit_comisd_0_1(HDGen *gen);      /* comisd xmm0, xmm1 */
+void emit_cvtsi2sd_xmm0_rax(HDGen *gen);   /* cvtsi2sd xmm0, [rsp] from rax (int) */
+void emit_cvtsi2sd_xmm1_rdi(HDGen *gen);   /* cvtsi2sd xmm1, [rsp] from rdi (int) */
+
 void emit_add_rax_rdi(HDGen *gen);
 void emit_sub_rax_rdi(HDGen *gen);
 void emit_mul_rax_rdi(HDGen *gen);
@@ -152,6 +170,7 @@ HDType *expr_static_type(HDGen *gen, const HDASTNode *node);
 /* lvalue address of an expression (rax = &expr); arrays decay to their
  * address so `int* p = a[0]` stores the row address. */
 void emit_base_addr(HDGen *gen, const HDASTNode *node);
+void emit_string_lit_addr(HDGen *gen, const char *s, size_t *out_off);
 
 /* -- Statement Generation ----------------------------------------- */
 

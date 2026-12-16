@@ -246,7 +246,7 @@ test_selfhost_battery: isa-test/selfhost_battery.c $(FRONT) $(MIR) wubu_tgemm_av
 #   make test_holyd_native
 holyd_emit_elf: tools/holyd_emit_elf.c tools/std_jit_stub.c holyd_lexer.c holyd_parse.c holyd_parse_ast.c holyd_codegen.c holyd_codegen_emit.c holyd_codegen_expr.c holyd_codegen_stmt.c holyd_codegen_api.c holyd_runtime.c wubu_preproc.c holyd_elf.c
 	$(CC) -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -DWUBU_HOSTED -include wubu_gnu_compat.h \
-		-I. -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime -I$(OS_ROOT) \
+		-I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime -I$(OS_ROOT) \
 		$^ -o tools/holyd_emit_elf
 
 holyd_elf_run: tools/holyd_elf_run.c

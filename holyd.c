@@ -46,7 +46,8 @@
 int bf_run(const char *src);   /* from brainfuck.c */
 
 /* Forward declarations for emit functions */
-static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_main);
+static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_main,
+                        int freestanding_elf);
 static int run_emit_elf(const char *src_file, const char *out_file);
 static int run_emit_pe(const char *src_file, const char *out_file);
 static int run_emit_bin(const char *src_file, const char *out_file);
@@ -328,7 +329,9 @@ static int run_target(const char *isa, const char *path)
 static int run_emit_elf(const char *src_file, const char *out_file) {
     HDGen gen;
     HDFunction mainfunc;
-    if (compile_main(src_file, &gen, &mainfunc) != 0) return 1;
+    /* Freestanding ELF: resolve write/Write/exit/Exit to the syscall stubs
+     * hd_write_elf embeds in the image at fixed VAs. */
+    if (compile_main(src_file, &gen, &mainfunc, 1) != 0) return 1;
 
     if (!mainfunc.func_ptr || mainfunc.code_size == 0) {
         fprintf(stderr, "holyd: main() has no code\n");
@@ -374,7 +377,8 @@ static int run_emit_elf(const char *src_file, const char *out_file) {
 }
 
 /* Shared: compile HolyD source and extract main() function body */
-static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_main) {
+static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_main,
+                        int freestanding_elf) {
     char *src = read_file(src_file);
     if (!src) { fprintf(stderr, "holyd: cannot read %s\n", src_file); return 1; }
 
@@ -392,6 +396,12 @@ static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_ma
 
     HDGen gen;
     hd_gen_init(&gen);
+    if (freestanding_elf)
+        /* Non-boot freestanding ELF: write/Write/exit/Exit resolve to the
+         * syscall stubs embedded by hd_write_elf (fixed VAs).  The boot and
+         * PE/bin paths must NOT register these -- their images don't contain
+         * the stubs. */
+        hd_register_freestanding_stubs(&gen);
     emit_prologue(&gen);
 
     if (ast->kind == HD_AST_BLOCK) {
@@ -439,7 +449,7 @@ static int compile_main(const char *src_file, HDGen *out_gen, HDFunction *out_ma
 static int run_emit_pe(const char *src_file, const char *out_file) {
     HDGen gen;
     HDFunction mainfunc;
-    if (compile_main(src_file, &gen, &mainfunc) != 0) return 1;
+    if (compile_main(src_file, &gen, &mainfunc, 0) != 0) return 1;
 
     if (!mainfunc.func_ptr || mainfunc.code_size == 0) {
         fprintf(stderr, "holyd: main() has no code\n");
@@ -495,7 +505,7 @@ static int run_emit_pe(const char *src_file, const char *out_file) {
 static int run_emit_bin(const char *src_file, const char *out_file) {
     HDGen gen;
     HDFunction mainfunc;
-    if (compile_main(src_file, &gen, &mainfunc) != 0) return 1;
+    if (compile_main(src_file, &gen, &mainfunc, 0) != 0) return 1;
 
     if (!mainfunc.func_ptr || mainfunc.code_size == 0) {
         fprintf(stderr, "holyd: main() has no code\n");

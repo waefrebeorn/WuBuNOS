@@ -7,12 +7,12 @@
  *   - Entry point = ELF_BASE_ADDR + code_start_offset
  *   - RWX permissions (simplest, works on all Linux kernels)
  *
- * Prepends a _start trampoline:
- *   call main     (e8 XX XX XX XX)  -- 5 bytes
- *   mov rdi, rax  (48 89 c7)        -- 3 bytes
- *   mov al, 60    (b0 3c)            -- 2 bytes
- *   syscall       (0f 05)            -- 2 bytes
- *   Total: 12 bytes
+ * Prepends a _start trampoline (15 bytes: call main, exit syscall) followed
+ * by the freestanding write(2)/exit(2) stubs, so a freestanding HolyC app can
+ * call write(1, buf, len) and exit(n) without libc:
+ *   write: mov eax,1; syscall; ret      exit: mov eax,60; syscall; ret
+ * The trampoline's call to main is patched to the user code that follows the
+ * 32-byte stub block; everything else stays relative.
  *
  * Pure C11, no compiler extensions. Byte-level serialization for portability.
  */
@@ -22,11 +22,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "holyd_codegen.h"   /* shared ELF layout / freestanding stub VAs */
+
 #define ELF_BASE_ADDR   0x400000
 /* Fixed file offset of the boot-image serial_puts routine (must match
  * HD_SERIAL_PUTS_OFF in holyd_codegen.h; the emitter registers the print
  * builtins to ELF_BASE_ADDR + this offset). */
 #define SERIAL_PUTS_OFF 0x6000
+
+/* Shared with the codegen: hd_write_elf places the _start trampoline followed
+ * by the freestanding write/exit stubs at these sizes/offsets, and the
+ * codegen calls the stubs by the VAs computed from them. */
+#define ELF_HDR_SIZE        HD_ELF_HDR_SIZE
+#define PHDR_SIZE           HD_ELF_PHDR_SIZE
+#define TRAMPOLINE_SIZE     HD_ELF_TRAMPOLINE_SIZE
 
 /* Portable write helpers — no struct packing, no __attribute__ */
 static void wb16(uint8_t *buf, uint16_t v) {
@@ -49,9 +58,6 @@ static void wb64(uint8_t *buf, uint64_t v) {
     buf[6] = (uint8_t)((v >> 48) & 0xFF);
     buf[7] = (uint8_t)((v >> 56) & 0xFF);
 }
-
-#define ELF_HDR_SIZE 64
-#define PHDR_SIZE 56
 
 /* Build ELF64 header into buf (64 bytes) */
 static void build_elf_header(uint8_t *buf, uint64_t entry, uint64_t filesz) {
@@ -98,15 +104,32 @@ static void build_phdr(uint8_t *buf, uint64_t filesz) {
  * instead of exiting. Found by actually RUNNING the emitted ELF in WEMU
  * (tools/wemu_run_elf, guest fault -6), which is the whole point of that loop.
  *
- * `mov eax, 60` (0xb8, 0x3c, 0, 0, 0) zero-extends, so rax is exactly 60. The
- * trampoline grows 12 -> 15 bytes; call_disp is computed from TRAMPOLINE_SIZE. */
-static const uint8_t trampoline_template[15] = {
-    0xe8, 0x00, 0x00, 0x00, 0x00,   /* call rel32 */
-    0x48, 0x89, 0xc7,                  /* mov rdi, rax */
-    0xb8, 0x3c, 0x00, 0x00, 0x00,      /* mov eax, 60  (__NR_exit) */
-    0x0f, 0x05                         /* syscall */
+ * `mov eax, 60` (0xb8, 0x3c, 0, 0, 0) zero-extends, so rax is exactly 60.
+ *
+ * After the 15-byte trampoline live the freestanding syscall stubs that
+ * hd_write_elf emits into the image at fixed VAs (HD_ELF_WRITE_STUB_VA /
+ * HD_ELF_EXIT_STUB_VA, from holyd_codegen.h).  The codegen registers them and
+ * calls them directly for a freestanding app's write()/exit(), so the call
+ * target is real code in the same PT_LOAD instead of an unresolved pointer.
+ *   write(2): mov eax,1; syscall; ret   -- rdi/rsi/rdx = fd,buf,len; rax = count
+ *   exit(2):  mov eax,60; syscall; ret  -- rdi = status; never returns
+ * TRAMPOLINE_SIZE (32) is shared with holyd_codegen.h; call_disp is derived
+ * from it so the trampoline's call to main still lands at the new code start. */
+static const uint8_t trampoline_template[HD_ELF_TRAMPOLINE_SIZE] = {
+    0xe8, 0x00, 0x00, 0x00, 0x00,   /* call rel32 -> main (patched below) */
+    0x48, 0x89, 0xc7,               /* mov rdi, rax */
+    0xb8, 0x3c, 0x00, 0x00, 0x00,   /* mov eax, 60  (__NR_exit) */
+    0x0f, 0x05,                     /* syscall */
+    /* write(2) stub at HD_ELF_WRITE_STUB_VA: mov eax,1; syscall; ret */
+    0xb8, 0x01, 0x00, 0x00, 0x00,
+    0x0f, 0x05,
+    0xc3,
+    /* exit(2) stub at HD_ELF_EXIT_STUB_VA: mov eax,60; syscall; ret */
+    0xb8, 0x3c, 0x00, 0x00, 0x00,
+    0x0f, 0x05,
+    0xc3,
+    0x00                            /* pad to HD_ELF_TRAMPOLINE_SIZE */
 };
-#define TRAMPOLINE_SIZE 15
 
 int hd_write_elf(const char *filename,
                  const uint8_t *code, size_t code_size,
@@ -136,7 +159,8 @@ int hd_write_elf(const char *filename,
         }
     }
 
-    /* Layout: [ELF header (64)] [PHDR (56)] [trampoline (12)] [user code] [data] */
+    /* Layout: [ELF header (64)] [PHDR (56)] [trampoline + write/exit stubs (32)]
+     * [user code] [data] */
     size_t hdr_size = ELF_HDR_SIZE + PHDR_SIZE;    /* 120 */
     size_t code_start = hdr_size + TRAMPOLINE_SIZE;
     size_t user_code_va = ELF_BASE_ADDR + code_start;
