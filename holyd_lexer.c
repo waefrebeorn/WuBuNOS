@@ -574,8 +574,10 @@ HDTokenType hd_lex_next(HDLexer *lex) {
             if (hd_peek(lex) == '=') { hd_advance(lex); return hd_make_token(lex, HD_TOK_PIPE_ASSIGN); }
             return hd_make_token(lex, HD_TOK_PIPE);
         case '^':
+            if (hd_peek(lex) == '^') { hd_advance(lex); return hd_make_token(lex, HD_TOK_LXOR); }
             if (hd_peek(lex) == '=') { hd_advance(lex); return hd_make_token(lex, HD_TOK_CARET_ASSIGN); }
             return hd_make_token(lex, HD_TOK_CARET);
+        case '`': return hd_make_token(lex, HD_TOK_BACKTICK);
         case '!':
             if (hd_peek(lex) == '=') { hd_advance(lex); return hd_make_token(lex, HD_TOK_NE); }
             return hd_make_token(lex, HD_TOK_BANG);

@@ -127,6 +127,21 @@ int64_t wubu_memcmp(const void *a, const void *b, size_t n) {
 
 /* Register the HolyD personality runtime functions with a codegen context
  * so the JIT resolves `Print` / `FpWriteFile` to real host addresses. */
+#include <math.h>   /* pow() for the hd_pow_d runtime helper */
+
+/* Runtime helpers for the HolyC backtick power operator (and logical xor codegen). */
+int64_t hd_ipow(int64_t b, int64_t e) {
+    if (e < 0) return 0;                 /* negative exponent -> 0 (integer domain) */
+    int64_t result = 1;
+    while (e > 0) {
+        if (e & 1) result *= b;
+        b *= b;
+        e >>= 1;
+    }
+    return result;
+}
+double hd_pow_d(double a, double b) { return pow(a, b); }
+
 void hd_register_holyd_runtime(HDGen *gen) {
     if (!gen) return;
     if (gen->n_extern_funcs >= 32) return;
@@ -205,6 +220,20 @@ void hd_register_holyd_runtime(HDGen *gen) {
                 HD_MAX_IDENT_LEN - 1);
         gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
         gen->extern_funcs[gen->n_extern_funcs].func_addr = libc[i].addr;
+        gen->n_extern_funcs++;
+    }
+
+    /* Backtick power helpers (plain C, no ABI shim — callable directly). */
+    static const struct { const char *name; void *addr; } pow_helpers[] = {
+        { "hd_ipow", (void *)hd_ipow },
+        { "hd_pow_d", (void *)hd_pow_d },
+    };
+    for (size_t i = 0; i < sizeof(pow_helpers) / sizeof(pow_helpers[0]); i++) {
+        if (gen->n_extern_funcs >= 32) return;
+        strncpy(gen->extern_funcs[gen->n_extern_funcs].c_name, pow_helpers[i].name,
+                HD_MAX_IDENT_LEN - 1);
+        gen->extern_funcs[gen->n_extern_funcs].c_name[HD_MAX_IDENT_LEN - 1] = '\0';
+        gen->extern_funcs[gen->n_extern_funcs].func_addr = pow_helpers[i].addr;
         gen->n_extern_funcs++;
     }
 }

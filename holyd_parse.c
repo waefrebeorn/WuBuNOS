@@ -1353,7 +1353,20 @@ static HDASTNode *parse_binop(HDParser *p, HDASTNode *(*higher)(HDParser*), cons
 /* -- Parse Cast ----------------------------------------------------- */
 static HDASTNode *parse_cast(HDParser *p);
 
-static HDASTNode *parse_mul(HDParser *p)      { return parse_binop(p, parse_cast, mul_ops); }
+/* Power (backtick `): highest precedence, right-associative, tighter than mul. */
+static HDASTNode *parse_pow(HDParser *p) {
+    HDASTNode *left = parse_cast(p);
+    if (peek(p) == HD_TOK_BACKTICK) {
+        advance(p);
+        HDASTNode *right = parse_pow(p);      /* right-assoc: 2`3`4 == 2`(3`4) */
+        HDASTNode *n = pnew(p, HD_AST_POW);
+        n->left = left; n->right = right;
+        return n;
+    }
+    return left;
+}
+
+static HDASTNode *parse_mul(HDParser *p)      { return parse_binop(p, parse_pow, mul_ops); }
 
 /* -- Parse Cast ----------------------------------------------------- */
 static HDASTNode *parse_cast(HDParser *p) {
@@ -1571,12 +1584,24 @@ static HDASTNode *parse_logic_and(HDParser *p) {
     return left;
 }
 
-static HDASTNode *parse_logic_or(HDParser *p) {
+/* Logical XOR (^^): between && and ||. Boolean operands, result 0/1. */
+static HDASTNode *parse_logic_xor(HDParser *p) {
     HDASTNode *left = parse_logic_and(p);
+    while (peek(p) == HD_TOK_LXOR) {
+        advance(p);
+        HDASTNode *n = pnew(p, HD_AST_LXOR);
+        n->left = left; n->right = parse_logic_and(p);
+        left = n;
+    }
+    return left;
+}
+
+static HDASTNode *parse_logic_or(HDParser *p) {
+    HDASTNode *left = parse_logic_xor(p);
     while (peek(p) == HD_TOK_OR) {
         advance(p);
         HDASTNode *n = pnew(p, HD_AST_OR);
-        n->left = left; n->right = parse_logic_and(p);
+        n->left = left; n->right = parse_logic_xor(p);
         left = n;
     }
     return left;

@@ -123,7 +123,7 @@ def build(tmp):
     exe = os.path.join(tmp, "holyd_run.exe" if os.name == "nt" else "holyd_run")
     cmd = ["gcc", "-O1", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DWUBU_HOSTED",
            "-include", "wubu_gnu_compat.h", "-I.", "-Icompat/win32",
-           "-I../WuBuOS/src/jit", "-I../WuBuOS/src/runtime", "-o", exe]
+           "-I../WuBuOS/src/jit", "-I../WuBuOS/src/runtime", "-lm", "-o", exe]
     cmd += [os.path.join(REPO, s) for s in SRCS]
     if os.name == "nt":
         cmd.append("-lpsapi")   # holyd_run names the faulting module on Windows

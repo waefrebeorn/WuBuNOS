@@ -214,11 +214,12 @@ HDType *expr_static_type(HDGen *gen, const HDASTNode *node)
                      * expression keeps the operand's type (missing this made `-10.0`
                      * and `x + (-1.0)` fall to the integer path). */
                     return expr_is_f64(gen, n->child);
-                case HD_AST_ADD: case HD_AST_SUB: case HD_AST_MUL: case HD_AST_DIV:
-                    /* usual arithmetic conversions: either operand double -> double */
-                    return expr_is_f64(gen, n->left) || expr_is_f64(gen, n->right);
-                case HD_AST_MOD:
-                    return false;                             /* integer-only */
+                case HD_AST_ADD: case HD_AST_SUB: case HD_AST_MUL: case HD_AST_POW: case HD_AST_DIV:
+                                    /* usual arithmetic conversions: either operand double -> double */
+                                    return expr_is_f64(gen, n->left) || expr_is_f64(gen, n->right);
+                                case HD_AST_MOD:
+                                case HD_AST_LXOR:
+                                    return false;                             /* integer-only / boolean result */
                 case HD_AST_ASSIGN:
                 case HD_AST_ADD_ASSIGN: case HD_AST_SUB_ASSIGN:
                 case HD_AST_MUL_ASSIGN: case HD_AST_DIV_ASSIGN:
@@ -294,7 +295,16 @@ static bool expr_pair_is_f64(HDGen *gen, const HDASTNode *l, const HDASTNode *r)
     return expr_is_f64(gen, l) || expr_is_f64(gen, r);
 }
 
-/* rax = left, rdi = right → SSE double op (0x58 add/0x5C sub/0x59 mul/
+/* look up a registered C runtime helper's address by c_name (extern_funcs[]) */
+static void *hd_extern_addr(HDGen *gen, const char *name)
+{
+    for (int i = 0; i < gen->n_extern_funcs; i++)
+        if (strcmp(gen->extern_funcs[i].c_name, name) == 0)
+            return gen->extern_funcs[i].func_addr;
+    return NULL;
+}
+
+/* rax = left, rdi = right -> SSE double op (0x58 add/0x5C sub/0x59 mul/
  * 0x5E div), result bit pattern back in rax.  No cdqe: the value is 64-bit,
  * not a 32-bit int that needs sign extension. */
 static void emit_fp_binop(HDGen *gen, uint8_t op, bool fpL, bool fpR)
@@ -1393,8 +1403,62 @@ int gen_expr(HDGen *gen, const HDASTNode *node) {
             emit_byte(gen, 0x48); emit_byte(gen, 0x31); emit_byte(gen, 0xF8);
             break;
 
-        /* Shift left/right */
-        case HD_AST_SHL:
+        case HD_AST_POW: {
+                    /* left ` right — right-assoc was built by the parser. */
+                    if (!expr_pair_is_f64(gen, node->left, node->right)) {
+                                            /* integer: hd_ipow(b,e) — Microsoft x64 ABI: rcx=b, rdx=e,
+                                             * 0x20 shadow space. (JIT code is SysV but the host helper is
+                                             * Microsoft, so the call must set up rcx/rdx + shadow.) */
+                                            gen_expr(gen, node->right);
+                                            emit_byte(gen,0x48); emit_byte(gen,0x89); emit_byte(gen,0xC2); /* mov rdx,rax (e) */
+                                            gen_expr(gen, node->left);
+                                            emit_byte(gen,0x48); emit_byte(gen,0x89); emit_byte(gen,0xC1); /* mov rcx,rax (b) */
+                                            emit_byte(gen,0x48); emit_byte(gen,0x83); emit_byte(gen,0xEC); emit_byte(gen,0x20); /* sub rsp,0x20 shadow */
+                                            void *fn = hd_extern_addr(gen, "hd_ipow");
+                                            if (fn) { emit_mov_rax_imm64(gen, (int64_t)fn); emit_byte(gen,0xFF); emit_byte(gen,0xD0); }
+                                                                    else { hd_trap_unresolved_call("hd_ipow"); }
+                                            emit_byte(gen,0x48); emit_byte(gen,0x83); emit_byte(gen,0xC4); emit_byte(gen,0x20); /* add rsp,0x20 */
+                                        } else {
+                                            /* float: hd_pow_d(a,b) — Microsoft x64 ABI: xmm0=a, xmm1=b,
+                                             * 0x20 shadow space; double returns in xmm0. */
+                                            bool fpL = expr_is_f64(gen, node->left), fpR = expr_is_f64(gen, node->right);
+                                            gen_expr(gen, node->left);
+                                            if (fpL) emit_movq_xmm0_rax(gen); else emit_cvtsi2sd_xmm0_rax(gen);
+                                            gen_expr(gen, node->right);
+                                            emit_byte(gen,0x48); emit_byte(gen,0x89); emit_byte(gen,0xC7); /* mov rdi,rax (temp) */
+                                            if (fpR) emit_movq_xmm1_rdi(gen); else emit_cvtsi2sd_xmm1_rdi(gen);
+                                            emit_byte(gen,0x48); emit_byte(gen,0x83); emit_byte(gen,0xEC); emit_byte(gen,0x20); /* sub rsp,0x20 shadow */
+                                            void *fn = hd_extern_addr(gen, "hd_pow_d");
+                                            if (fn) { emit_mov_rax_imm64(gen, (int64_t)fn); emit_byte(gen,0xFF); emit_byte(gen,0xD0); emit_movq_rax_xmm0(gen); }
+                                            else { hd_trap_unresolved_call("hd_pow_d"); }
+                                            emit_byte(gen,0x48); emit_byte(gen,0x83); emit_byte(gen,0xC4); emit_byte(gen,0x20); /* add rsp,0x20 */
+                                        }
+                    break;
+                }
+
+                case HD_AST_LXOR: {
+                            /* (left != 0) != (right != 0) -> 0/1 in rax; handles int and double.
+                             * left_bool is kept on the stack so a right operand that clobbers
+                             * rdi/rax can't corrupt it. */
+                            gen_expr(gen, node->left);
+                            if (expr_is_f64(gen, node->left)) { emit_movq_xmm0_rax(gen); emit_byte(gen,0xF2); emit_byte(gen,0x0F); emit_byte(gen,0x2C); emit_byte(gen,0xC0); /* cvttsd2si rax,xmm0 */ }
+                            emit_byte(gen,0x48); emit_byte(gen,0x85); emit_byte(gen,0xC0);   /* test rax,rax */
+                            emit_byte(gen,0x0F); emit_byte(gen,0x95); emit_byte(gen,0xC0);   /* setne al */
+                            emit_byte(gen,0x48); emit_byte(gen,0x0F); emit_byte(gen,0xB6); emit_byte(gen,0xC0); /* movzx rax,al */
+                            emit_byte(gen,0x50);                                            /* push rax (left_bool) */
+                            gen_expr(gen, node->right);
+                            if (expr_is_f64(gen, node->right)) { emit_movq_xmm0_rax(gen); emit_byte(gen,0xF2); emit_byte(gen,0x0F); emit_byte(gen,0x2C); emit_byte(gen,0xC0); }
+                            emit_byte(gen,0x48); emit_byte(gen,0x85); emit_byte(gen,0xC0);
+                            emit_byte(gen,0x0F); emit_byte(gen,0x95); emit_byte(gen,0xC0);
+                            emit_byte(gen,0x48); emit_byte(gen,0x0F); emit_byte(gen,0xB6); emit_byte(gen,0xC0);
+                            emit_byte(gen,0x5F);                                            /* pop rdi (left_bool) */
+                                                                    emit_byte(gen,0x48); emit_byte(gen,0x31); emit_byte(gen,0xC7);   /* xor rdi,rax  (0xC7: dest=rdi) */
+                                                                    emit_byte(gen,0x48); emit_byte(gen,0x89); emit_byte(gen,0xF8);   /* mov rax,rdi  (result -> rax for ret) */
+                            break;
+                        }
+
+                /* Shift left/right */
+                case HD_AST_SHL:
             gen_expr(gen, node->left); emit_byte(gen, 0x50); /* push left */
             gen_expr(gen, node->right);
             emit_byte(gen, 0x5F);              /* pop rdi (left) */
