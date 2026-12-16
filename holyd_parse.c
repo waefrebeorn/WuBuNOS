@@ -34,6 +34,19 @@
 
 /* -- AST Utilities ------------------------------------------------ */
 
+/* Append an empty-argument hole (NULL) to a call node. The default-argument
+ * pre-pass fills NULL holes positionally from the callee's param defaults.
+ * (hd_ast_add_arg skips NULL, so holes are appended directly.) */
+static void call_push_hole(HDASTNode *call) {
+    if (call->n_args >= call->args_cap) {
+        call->args_cap = call->args_cap ? call->args_cap * 2 : 4;
+        HDASTNode **na = realloc(call->args, call->args_cap * sizeof(HDASTNode*));
+        if (!na) return;
+        call->args = na;
+    }
+    call->args[call->n_args++] = NULL;
+}
+
 
 /* -- AST Print (debug) -------------------------------------------- */
 
@@ -1180,9 +1193,15 @@ static HDASTNode *parse_postfix(HDParser *p) {
             HDASTNode *call = pnew(p, HD_AST_FUNC_CALL);
             call->callee = expr;
             if (peek(p) != HD_TOK_RPAREN) {
-                hd_ast_add_arg(call, parse_assign(p));
-                while (match(p, HD_TOK_COMMA))
+                /* An empty slot (,, or leading ,) is a hole: push NULL; the
+                 * default pre-pass fills it from that parameter's default. */
+                if (peek(p) == HD_TOK_COMMA) call_push_hole(call);
+                else hd_ast_add_arg(call, parse_assign(p));
+                while (match(p, HD_TOK_COMMA)) {
+                    if (peek(p) == HD_TOK_COMMA) { call_push_hole(call); continue; } /* empty slot */
+                    if (peek(p) == HD_TOK_RPAREN) break; /* trailing comma */
                     hd_ast_add_arg(call, parse_assign(p));
+                }
             }
             expect(p, HD_TOK_RPAREN);
             expr = call;

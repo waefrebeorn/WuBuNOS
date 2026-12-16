@@ -116,6 +116,18 @@ PROGRAMS = [
     ("default arg 1", "I64 f(I64 x, I64 y=10){ return x+y; } I64 main(){ return f(5); }", 15),
     ("default arg 2", "I64 f(I64 x, I64 y=10){ return x+y; } I64 main(){ return f(5,100); }", 105),
     ("default arg 3", "I64 f(I64 x, I64 y=2, I64 z=3){ return x+y+z; } I64 main(){ return f(1); }", 6),
+    ("default first param", "I64 f(I64 x=1, I64 y, I64 z){ return x+y+z; } I64 main(){ return f(0,2,3); }", 5),
+    ("default expression", "I64 f(I64 x, I64 y=2*3){ return x+y; } I64 main(){ return f(1); }", 7),
+    ("default is call", "I64 g(I64 v){ return v*2; } I64 f(I64 x, I64 y=g(3)){ return x+y; } I64 main(){ return f(1); }", 7),
+    ("default recursive callee", "I64 fact(I64 n){ return n<=1?1:n*fact(n-1); } I64 f(I64 x, I64 n=5){ return fact(n)*x; } I64 main(){ return f(2); }", 240),
+    ("default loop callee", "I64 f(I64 x, I64 y=10){ I64 s=0; for(I64 i=0;i<3;i++) s+=y; return x+s; } I64 main(){ return f(1); }", 31),
+    ("default pad 3", "I64 f(I64 x, I64 y=2, I64 z=3, I64 w=4){ return x+y+z+w; } I64 main(){ return f(1); }", 10),
+    ("default 0 args all defaulted", "I64 f(I64 x=1, I64 y=2){ return x+y; } I64 main(){ return f(); }", 3),
+    ("default full args no pad", "I64 f(I64 x, I64 y=10){ return x+y; } I64 main(){ return f(5,100); }", 105),
+    ("default empty leading hole", "I64 Test(I64 i=4, I64 j, I64 k=5){ return i+j+k; } I64 main(){ return Test(,3); }", 12),
+    ("default empty middle hole", "I64 f(I64 a, I64 b=20, I64 c){ return a+b+c; } I64 main(){ return f(1,,3); }", 24),
+    ("default empty both ends", "I64 f(I64 a=1, I64 b=2, I64 c=3){ return a+b+c; } I64 main(){ return f(,5,); }", 9),
+    ("default trailing comma", "I64 f(I64 a, I64 b, I64 c=30){ return a+b+c; } I64 main(){ return f(1,2,); }", 33),
 ]
 
 

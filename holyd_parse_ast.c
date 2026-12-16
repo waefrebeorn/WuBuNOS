@@ -272,19 +272,28 @@ static void hdpd_pad(HDASTNode *n, HDASTNode **fdef, int *fnpar, int nfd) {
     if ((n->kind == HD_AST_FUNC_CALL || n->kind == HD_AST_CALL) && n->callee && n->callee->kind == HD_AST_IDENT) {
         for (int fi = 0; fi < nfd; fi++) {
             if (fdef[fi] && fdef[fi]->ident[0] && strcmp(fdef[fi]->ident, n->callee->ident) == 0) {
-                if (n->n_args < fnpar[fi]) {
-                    bool all_def = true;
-                    for (int i = n->n_args; i < fnpar[fi]; i++)
-                        if (!fdef[fi]->param_defaults[i]) { all_def = false; break; }
-                    if (all_def) {
-                        HDASTNode **na = realloc(n->args, (size_t)fnpar[fi] * sizeof(HDASTNode*));
-                        if (na) {
-                            n->args = na;
-                            for (int i = n->n_args; i < fnpar[fi]; i++)
-                                n->args[i] = hd_ast_clone(fdef[fi]->param_defaults[i]);
-                            n->n_args = fnpar[fi];
-                        }
+                int np = fnpar[fi], na = n->n_args;
+                /* Can every param be supplied: provided (non-NULL), or a hole
+                 * (NULL) with a default, or trailing-but-defaulted? */
+                int ok = 1;
+                for (int i = 0; i < np; i++) {
+                    if (i < na) { if (n->args[i] == NULL && !fdef[fi]->param_defaults[i]) ok = 0; }
+                    else if (!fdef[fi]->param_defaults[i]) ok = 0;
+                }
+                if (ok) {
+                    if (na < np) {
+                        HDASTNode **na2 = realloc(n->args, (size_t)np * sizeof(HDASTNode*));
+                        if (!na2) break; /* realloc fail: leave as-is */
+                        n->args = na2;
+                        for (int i = na; i < np; i++)
+                            n->args[i] = hd_ast_clone(fdef[fi]->param_defaults[i]);
+                        na = np;
                     }
+                    /* fill any empty (NULL) holes positionally with their default */
+                    for (int i = 0; i < na; i++)
+                        if (n->args[i] == NULL)
+                            n->args[i] = hd_ast_clone(fdef[fi]->param_defaults[i]);
+                    n->n_args = na;
                 }
                 break;
             }
