@@ -1821,6 +1821,13 @@ static HDASTNode *parse_stmt(HDParser *p) {
     /* Switch statement: switch(expr) { case VAL: ... default: ... } */
     if (match(p, HD_KW_SWITCH)) {
         HDASTNode *n = pnew(p, HD_AST_SWITCH);
+        /* HolyC `switch [] (expr)`: the [] marks the value is known in range so
+         * the bounds check can be skipped. Accept the marker and compile as a
+         * normal switch (correct for in-range values; the [] is a hint). */
+        if (peek(p) == HD_TOK_LBRACKET) {
+            advance(p); /* [ */
+            if (peek(p) == HD_TOK_RBRACKET) advance(p); /* ] */
+        }
         expect(p, HD_TOK_LPAREN);
         n->cond = parse_expr(p);
         expect(p, HD_TOK_RPAREN);
