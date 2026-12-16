@@ -128,6 +128,10 @@ PROGRAMS = [
     ("default empty middle hole", "I64 f(I64 a, I64 b=20, I64 c){ return a+b+c; } I64 main(){ return f(1,,3); }", 24),
     ("default empty both ends", "I64 f(I64 a=1, I64 b=2, I64 c=3){ return a+b+c; } I64 main(){ return f(,5,); }", 9),
     ("default trailing comma", "I64 f(I64 a, I64 b, I64 c=30){ return a+b+c; } I64 main(){ return f(1,2,); }", 33),
+    ("default hole expr default", "I64 f(I64 a, I64 b=2*3, I64 c){ return a+b+c; } I64 main(){ return f(1,,4); }", 11),
+    ("default multi holes", "I64 f(I64 a=1, I64 b=2, I64 c=3, I64 d=4){ return a+b+c+d; } I64 main(){ return f(,,9,); }", 16),
+    ("default hole call default", "I64 g(I64 v){ return v*2; } I64 f(I64 a, I64 b=g(5), I64 c){ return a+b+c; } I64 main(){ return f(1,,3); }", 14),
+    ("default hole recursive self-call", "I64 f(I64 x, I64 y=2, I64 z=5){ if(z==0) return x*y; return f(x,,z-1); } I64 main(){ return f(3,2); }", 6),
 ]
 
 
