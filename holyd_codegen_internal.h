@@ -66,6 +66,13 @@ int  hd_note_forward_call(HDGen *gen, const char *name);
  * body). Returns how many sites were patched. */
 int  hd_patch_forward_calls(HDGen *gen, void *main_exec);
 
+/* Record a deferred patch for a function referenced as a VALUE (not called)
+ * in a global initializer before its body is codegen'd (ELF link mode
+ * generates main first, whose prologue emits the inits, so a helper's
+ * func_ptr is not yet set -> the old code emitted 0). Emits `mov rax,0` and
+ * records the imm64 slot; patched after every function has an address. */
+int  hd_note_forward_value(HDGen *gen, const char *name);
+
 /* -- Global (data-section) variable access ----------------------- */
 /* Emits a RIP-relative mov rax, [rip+disp32] load of a data-section global
  * at `global_offset` and records a patch so the caller (hd_eval /

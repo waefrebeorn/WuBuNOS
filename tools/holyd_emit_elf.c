@@ -171,6 +171,7 @@ int main(int argc, char **argv) {
             uint8_t *save_code = gen.code;
             size_t save_size = gen.code_size, save_cap = gen.code_cap;
             int saved_gp = gen.n_global_patches, saved_ec = gen.n_elf_calls;
+            int saved_fv = gen.n_fwd_values;
             gen.code = NULL; gen.code_size = 0; gen.code_cap = 0;
             for (int i = 0; i < ast->n_stmts; i++) {
                 HDASTNode *s = ast->stmts[i];
@@ -183,6 +184,7 @@ int main(int argc, char **argv) {
              * real image. */
             gen.n_global_patches = saved_gp;
             gen.n_elf_calls = saved_ec;
+            gen.n_fwd_values = saved_fv;
 
             /* main first: offset 0 must be main (the trampoline calls it). */
             int main_pos = -1;
@@ -283,6 +285,22 @@ int main(int argc, char **argv) {
                 int32_t disp32 = (int32_t)(target - (pp + 4));
                 memcpy(gen.code + pp, &disp32, 4);
             }
+        }
+        /* deferred function-as-value slots: patch placeholder 0s with real VAs */
+        for (int i = 0; i < gen.n_fwd_values; i++) {
+            uint64_t va = 0;
+            for (int f = 0; f < gen.elf_n_funcs; f++)
+                if (strcmp(gen.functions[f].name, gen.fwd_values[i].name) == 0) {
+                    va = HD_ELF_BASE_ADDR + (HD_ELF_HDR_SIZE + HD_ELF_PHDR_SIZE + HD_ELF_TRAMPOLINE_SIZE) + gen.elf_func_offsets[f];
+                    break;
+                }
+            if (va == 0) {
+                fprintf(stderr, "elf link: unresolved function-as-value '%s'\n", gen.fwd_values[i].name);
+                free(gen.code); free(gen.data);
+                return 1;
+            }
+            if (gen.fwd_values[i].imm_pos + 8 <= code_size)
+                memcpy(gen.code + gen.fwd_values[i].imm_pos, &va, sizeof(uint64_t));
         }
         int rc = hd_write_elf(argv[2], gen.code, code_size, gen.data, gen.data_size,
                               NULL, NULL, 0);

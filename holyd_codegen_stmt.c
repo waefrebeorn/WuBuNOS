@@ -74,6 +74,7 @@ void hd_gen_init(HDGen *gen) {
     /* Do NOT preserve global_patches - they are ephemeral per-compilation */
     
     memset(gen, 0, sizeof(*gen));
+    gen->current_fn_index = -1;  /* module scope until a function loop sets it per-function */
     
     /* Restore symbol table, function table, and data section */
     gen->symbols = saved_symbols;
@@ -745,6 +746,7 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                  * positions (no rollback), so the emitter can patch them
                  * against the final code size. */
                 int slot = gen->n_functions;
+                if (getenv("HOLYD_TRACE_FN") && !strcmp(node->ident, "f")) fprintf(stderr, "[ELFPATH] registering f (elf), slot=%d\n", slot);
                 if (slot < HD_MAX_FUNCTIONS) {
                     strncpy(gen->functions[slot].name, node->ident, HD_MAX_IDENT_LEN - 1);
                     gen->functions[slot].name[HD_MAX_IDENT_LEN - 1] = '\0';
@@ -780,6 +782,7 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                             memcpy(&p[1], &disp, sizeof(disp));
                         }
                     }
+                    if (getenv("HOLYD_TRACE_FN") && !strcmp(node->ident, "f")) fprintf(stderr, "[NONELEF] registering f, code_size=%zu\n", gen->code_size);
                     /* Save function body code size BEFORE restoring main code buffer */
                     size_t func_body_size = gen->code_size;
                     /* Restore main code buffer */
@@ -799,8 +802,10 @@ int gen_stmt(HDGen *gen, const HDASTNode *node) {
                      * with a non-trivial middle body. */
                     int slot = -1;
                     for (int e = 0; e < gen->n_functions; e++) {
-                        if (gen->functions[e].func_ptr == NULL &&
-                            strcmp(gen->functions[e].name, node->ident) == 0) {
+                        /* Match by name even if the slot holds a prototype stub
+                         * (func_ptr != NULL), so the definition overwrites the
+                         * stub slot instead of appending a duplicate. */
+                        if (strcmp(gen->functions[e].name, node->ident) == 0) {
                             slot = e;
                             break;
                         }

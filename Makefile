@@ -249,20 +249,21 @@ holyd_emit_elf: tools/holyd_emit_elf.c tools/std_jit_stub.c holyd_lexer.c holyd_
 		-I. -Icompat/win32 -I$(OS_ROOT)/jit -I$(OS_ROOT)/runtime -I$(OS_ROOT) \
 		$^ -o tools/holyd_emit_elf
 
-holyd_elf_run: tools/holyd_elf_run.c
+holyd_elf_run: tools/holyd_elf_run.c tools/std_jit_stub.c
 	$(CC) -O2 -std=c11 -I. $^ -o tools/holyd_elf_run
 
 test_holyd_native: holyd_emit_elf holyd_elf_run
-	printf 'int main(void) { return 42; }' > /tmp/_nat.hc
-	./tools/holyd_emit_elf /tmp/_nat.hc /tmp/_nat.elf
-	./tools/holyd_elf_run /tmp/_nat.elf; e42=$$?; \
+	mkdir -p build
+	printf 'int main(void) { return 42; }' > build/_nat.hc
+	./tools/holyd_emit_elf build/_nat.hc build/_nat.elf
+	./tools/holyd_elf_run build/_nat.elf; e42=$$?; \
 	if [ "$$e42" -eq 42 ]; then echo "HOLY-NATIVE: return-42 -> exit 42 OK"; \
 	else echo "HOLY-NATIVE FAIL (return-42): exit=$$e42"; exit 1; fi
-	./tools/holyd_emit_elf tools/selfbuild_checksum.hc /tmp/_csum.elf
-	./tools/holyd_elf_run /tmp/_csum.elf; ec=$$?; \
+	./tools/holyd_emit_elf tools/selfbuild_checksum.hc build/_csum.elf
+	./tools/holyd_elf_run build/_csum.elf; ec=$$?; \
 	if [ "$$ec" -eq 67 ]; then echo "HOLY-NATIVE: pointer-walk 323 -> exit 67 OK (matches loader)"; \
 	else echo "HOLY-NATIVE FAIL (checksum): exit=$$ec want 67 (323 & 0xff)"; exit 1; fi
-	rm -f /tmp/_nat.hc /tmp/_nat.elf /tmp/_csum.hc /tmp/_csum.elf /tmp/_nat.out /tmp/_csum.out
+	rm -f build/_nat.hc build/_nat.elf build/_csum.hc build/_csum.elf build/_nat.out build/_csum.out
 
 # ── Full-circle boot: HolyD-emitted ELF boots under GRUB into long mode ──
 # Emits a multiboot-bootable kernel (`hd_write_boot_elf`: 32-bit prologue ->

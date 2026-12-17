@@ -28,6 +28,7 @@
 #include <stddef.h>
 
 void *jit_alloc_exec(size_t size);
+void *jit_alloc_exec_at(void *base, size_t size);
 void jit_free_exec(void *ptr, size_t size);
 
 #if defined(_WIN32)
@@ -97,11 +98,16 @@ int main(int argc, char **argv) {
         if (rd32(ph + 0) != PT_LOAD) continue;
         uint64_t off = rd64(ph + 8), vaddr = rd64(ph + 16);
         uint64_t filesz = rd64(ph + 32), memsz = rd64(ph + 40);
+        base = vaddr & ~(uintptr_t)0xfff;
         size_t lead = (size_t)(vaddr & 0xfff);
         code_sz = (size_t)memsz + lead;
-        code = jit_alloc_exec(code_sz);
+        /* Map the code at the ELF's own vaddr so absolute addresses embedded in
+           the code resolve. fn-ptr globals store a function's absolute vaddr,
+           and the indirect call jumps through it -- with a random JIT base that
+           address is unmapped. (Direct calls are relative and were fine.) */
+        code = jit_alloc_exec_at((void *)base, code_sz);
+        if (!code) code = jit_alloc_exec(code_sz);   /* fall back to random base */
         if (!code) { fprintf(stderr, "cannot allocate %zu bytes\n", code_sz); return 2; }
-        base = vaddr & ~(uintptr_t)0xfff;
         memcpy((char *)code + lead, img + off, (size_t)filesz);
         break;
     }

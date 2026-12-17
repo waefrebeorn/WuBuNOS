@@ -29,6 +29,10 @@ void *jit_alloc_exec(size_t size) {
     return VirtualAlloc(NULL, hd_page_round(size),
                         MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
 }
+void *jit_alloc_exec_at(void *base, size_t size) {
+    return VirtualAlloc(base, hd_page_round(size),
+                        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+}
 void jit_free_exec(void *p, size_t size) { (void)size; if (p) VirtualFree(p, 0, MEM_RELEASE); }
 void *jit_lock_exec(void *p, size_t size) {
     DWORD old;
@@ -46,6 +50,12 @@ void *jit_alloc_exec(size_t size) {
     size = (size + 4095) & ~(size_t)4095;
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+void *jit_alloc_exec_at(void *base, size_t size) {
+    size = (size + 4095) & ~(size_t)4095;
+    void *p = mmap(base, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     return p == MAP_FAILED ? NULL : p;
 }
 void jit_free_exec(void *p, size_t size) {

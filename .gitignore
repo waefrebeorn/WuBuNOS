@@ -6,6 +6,7 @@ test_gauntlet/depot/c-testsuite/upstream/
 test_gauntlet/depot/writing-c-compiler/upstream/
 
 # Ignore build artifacts
+build/
 *.o
 *.a
 *.so

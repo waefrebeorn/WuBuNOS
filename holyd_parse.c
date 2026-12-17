@@ -1420,17 +1420,18 @@ static HDASTNode *parse_cast(HDParser *p) {
          * inner `x` was lost, causing "expected RPAREN, got IDENT". */
         if (tok == HD_TOK_IDENT) {
             const char *id = p->lex->tok.text;
+            bool is_typedef = false, is_tag = false;
             for (int i = 0; i < p->n_typedefs; i++)
-                if (strcmp(p->typedef_names[i], id) == 0) { is_type = true; break; }
+                if (strcmp(p->typedef_names[i], id) == 0) { is_typedef = true; is_type = true; break; }
             if (!is_type)
                 for (int i = 0; i < p->n_named_types; i++)
-                    if (strcmp(p->named_type_names[i], id) == 0) { is_type = true; break; }
-            /* A struct tag can be SHADOWED by a variable of the same name:
-             * `struct s {...}; f(struct s s){ ... (s.b-8) ... }` — inside the
-             * function, `(s.b-8)` is an expression, not a cast. A cast of a
-             * named type is only ever `(T)` or `(T*)`, so require one of those
-             * right after the identifier. */
-            if (is_type) {
+                    if (strcmp(p->named_type_names[i], id) == 0) { is_tag = true; is_type = true; break; }
+            /* The RPAREN/STAR disambiguation is ONLY for struct/union/enum TAGS:
+             * a tag can be SHADOWED by a variable of the same name, so
+             * `(s.b-8)` is an expression, not a cast. A typedef name is never
+             * shadowed this way and its operand can be any expression (e.g.
+             * `(fn)f`), so do NOT require RPAREN/STAR after a typedef. */
+            if (is_type && is_tag) {
                 int sp = p->lex->pos, sl = p->lex->line, sc = p->lex->col;
                 advance(p);
                 int nxt = peek(p);
@@ -2052,19 +2053,103 @@ HDASTNode *hd_parse_decl(HDParser *p) {
      * as a type. Returns a no-op decl node. */
     if (match(p, HD_KW_TYPEDEF)) {
         HDType *base = parse_type(p);
-        if (peek(p) != HD_TOK_IDENT) {
+
+        /* Declarator after the base type. The original path only accepted a
+         * bare IDENT name, so `typedef I64 (*fn)(I64)` / `typedef I64 *p`
+         * left peek != IDENT and the typedef was silently dropped (n_typedefs
+         * stayed 0), which later made `(fn)f` parse as a parenthesized
+         * expression instead of a cast. Mirror the non-typedef declarator
+         * handling (lines 2283-2360) so pointer / function-pointer /
+         * pointer-to-array typedef names are registered. */
+        char tdname[HD_MAX_IDENT_LEN];
+        tdname[0] = '\0';
+        if (peek(p) == HD_TOK_STAR) {
+            advance(p); /* * */
+            if (peek(p) != HD_TOK_IDENT) { parse_error(p, "expected ident after '*' in typedef"); return NULL; }
+            strncpy(tdname, p->lex->tok.text, HD_MAX_IDENT_LEN - 1); tdname[HD_MAX_IDENT_LEN - 1] = '\0';
+            advance(p); /* name */
+            HDType *ptr = (HDType *)calloc(1, sizeof(HDType));
+            ptr->kind = HD_TYPE_PTR; ptr->base = base; ptr->size = 8; base = ptr;
+        } else if (peek(p) == HD_TOK_LPAREN) {
+            int sp = p->lex->pos, sl = p->lex->line, sc = p->lex->col;
+            advance(p); /* ( */
+            if (peek(p) == HD_TOK_STAR) {
+                /* (*name)(params) function pointer, or (*name)[N] pointer-to-array */
+                advance(p); /* * */
+                if (peek(p) != HD_TOK_IDENT) { parse_error(p, "expected ident after '(*' in typedef"); return NULL; }
+                strncpy(tdname, p->lex->tok.text, HD_MAX_IDENT_LEN - 1); tdname[HD_MAX_IDENT_LEN - 1] = '\0';
+                advance(p); /* name */
+                expect(p, HD_TOK_RPAREN); /* ) */
+                if (peek(p) == HD_TOK_LPAREN) {
+                    /* function pointer (*name)(params) */
+                    advance(p); /* ( */
+                    HDType *fn_type = (HDType *)calloc(1, sizeof(HDType));
+                    fn_type->kind = HD_TYPE_FUNC;
+                    fn_type->param_types = (HDType **)calloc(HD_MAX_PARAMS, sizeof(HDType *));
+                    fn_type->n_params = 0;
+                    if (peek(p) != HD_TOK_RPAREN) {
+                        while (fn_type->n_params < HD_MAX_PARAMS && peek(p) != HD_TOK_RPAREN) {
+                            HDType *pt = parse_type(p);
+                            if (peek(p) == HD_TOK_IDENT) advance(p); /* skip param name */
+                            fn_type->param_types[fn_type->n_params] = pt;
+                            fn_type->n_params++;
+                            if (peek(p) == HD_TOK_COMMA) { advance(p); continue; }
+                            break;
+                        }
+                    }
+                    expect(p, HD_TOK_RPAREN); /* ) */
+                    HDType *fpt = (HDType *)calloc(1, sizeof(HDType));
+                    fpt->kind = HD_TYPE_PTR; fpt->base = fn_type; fpt->size = 8;
+                    base = fpt;
+                } else if (peek(p) == HD_TOK_LBRACKET) {
+                    /* (*name)[N] — pointer to (multi-dim) array */
+                    int dims[16], nd = 0;
+                    while (peek(p) == HD_TOK_LBRACKET && nd < 16) {
+                        advance(p); /* [ */
+                        int asz = 0;
+                        if (peek(p) == HD_TOK_INT) { asz = (int)p->lex->tok.int_val; advance(p); }
+                        expect(p, HD_TOK_RBRACKET);
+                        dims[nd++] = asz;
+                    }
+                    HDType *inner = base;
+                    for (int di = nd - 1; di >= 0; di--) {
+                        HDType *arr = (HDType *)calloc(1, sizeof(HDType));
+                        arr->kind = HD_TYPE_ARRAY; arr->base = inner;
+                        arr->array_size = dims[di];
+                        arr->size = (dims[di] > 0) ? hd_type_size(inner) * dims[di] : hd_type_size(inner);
+                        inner = arr;
+                    }
+                    HDType *pta = (HDType *)calloc(1, sizeof(HDType));
+                    pta->kind = HD_TYPE_PTR; pta->base = inner; pta->size = 8;
+                    base = pta;
+                } else {
+                    /* (*name) with no params/array — plain pointer */
+                    HDType *ptr = (HDType *)calloc(1, sizeof(HDType));
+                    ptr->kind = HD_TYPE_PTR; ptr->base = base; ptr->size = 8; base = ptr;
+                }
+            } else {
+                /* (name) — backtrack, plain name */
+                p->lex->pos = sp; p->lex->line = sl; p->lex->col = sc;
+                hd_lex_next(p->lex);
+                if (peek(p) != HD_TOK_IDENT) { parse_error(p, "expected identifier in typedef"); return NULL; }
+                strncpy(tdname, p->lex->tok.text, HD_MAX_IDENT_LEN - 1); tdname[HD_MAX_IDENT_LEN - 1] = '\0';
+                advance(p);
+            }
+        } else if (peek(p) == HD_TOK_IDENT) {
+            strncpy(tdname, p->lex->tok.text, HD_MAX_IDENT_LEN - 1); tdname[HD_MAX_IDENT_LEN - 1] = '\0';
+            advance(p);
+        } else {
             parse_error(p, "expected typedef name");
             return NULL;
         }
-        const char *tdname = p->lex->tok.text;
+
         if (p->n_typedefs < 64) {
             strncpy(p->typedef_names[p->n_typedefs], tdname, HD_MAX_IDENT_LEN - 1);
             p->typedef_types[p->n_typedefs] = base;
             p->n_typedefs++;
         }
-        advance(p); /* consume the typedef name */
-        /* Array suffix: `typedef int arr_t[i]` / `[N]` (VLA if size is a
-         * variable). Wrap the base type in an ARRAY type. */
+        /* Array suffix on the name: `typedef int arr_t[i]` / `[N]` (VLA if
+         * size is a variable). Wrap the base type in an ARRAY type. */
         while (peek(p) == HD_TOK_LBRACKET) {
             advance(p);
             HDType *arr = (HDType *)calloc(1, sizeof(HDType));

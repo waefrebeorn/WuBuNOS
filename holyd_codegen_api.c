@@ -393,6 +393,33 @@ int64_t hd_eval(const char *source) {
     return result;
 }
 
+/* True if any top-level global VAR_DECL is initialized from a function
+ * (e.g. `fn g=(fn)f`), which hd_compile_func's FUNC_DECL-only loop never
+ * initializes -> g stays 0 -> call 0 -> SEGV. Detects a function-as-value
+ * init (ident, possibly cast-wrapped) so the narrow single-exec path triggers
+ * only for those, leaving the 87 (no such global) on the clean per-function
+ * path. */
+static int hd_is_function_ref(HDGen *gen, HDASTNode *e) {
+    while (e && e->kind == HD_AST_CAST) e = e->child;
+    if (e && e->kind == HD_AST_IDENT) {
+        for (int i = 0; i < gen->n_functions; i++)
+            if (!strcmp(gen->functions[i].name, e->ident)) return 1;
+        for (int i = 0; i < gen->n_pending_fn_names; i++)
+            if (!strcmp(gen->pending_fn_names[i], e->ident)) return 1;
+    }
+    return 0;
+}
+static int hd_source_has_global_fn_init(HDGen *gen, HDASTNode *ast) {
+    if (!ast || !gen) return 0;
+    for (int i = 0; i < ast->n_stmts; i++) {
+        HDASTNode *s = ast->stmts[i];
+        if (s->kind == HD_AST_VAR_DECL && s->init) {
+            if (hd_is_function_ref(gen, s->init)) return 1;
+        }
+    }
+    return 0;
+}
+
 void *hd_compile_func(const char *source, const char *func_name) {
     HDLexer lex;
     hd_lex_init(&lex, source);
@@ -483,6 +510,20 @@ void *hd_compile_func(const char *source, const char *func_name) {
         gen.n_pending_fn_names++;
     }
 
+    /* Narrow path: if the source has a module-level global fn-ptr initializer
+     * (`fn g=(fn)f`), codegen the globals BEFORE the function loop so `main`'s
+     * ref to g has the correct offset (g must exist when main is generated),
+     * then free ast. */
+    int narrow = 0; size_t init_start = 0;
+    if (target_name[0] && hd_source_has_global_fn_init(&gen, ast)) {
+        narrow = 1; init_start = gen.code_size;
+        gen.in_function = false;
+        gen.module_scope = true;
+        for (int i = 0; i < ast->n_stmts; i++)
+            if (ast->stmts[i]->kind == HD_AST_VAR_DECL) gen_stmt(&gen, ast->stmts[i]);
+        emit_byte(&gen, 0xC3); /* ret after the init block */
+    }
+
     /* Generate each function, recording its code offset */
     typedef struct { char name[64]; size_t code_offset; } func_offset_t;
     func_offset_t foffsets[HD_MAX_FUNCTIONS];
@@ -490,6 +531,7 @@ void *hd_compile_func(const char *source, const char *func_name) {
 
     for (int i = 0; i < n_funcs; i++) {
         size_t offset_before = gen.code_size;
+        gen.current_fn_index = i;   /* fwd_values in this body owned by this function index */
         hd_gen_function(&gen, funcs[i]);
         if (funcs[i]->ident) {
             strncpy(foffsets[n_foffsets].name, funcs[i]->ident, 63);
@@ -498,6 +540,8 @@ void *hd_compile_func(const char *source, const char *func_name) {
             n_foffsets++;
         }
     }
+
+    gen.current_fn_index = -1;   /* back to module scope */
 
     hd_ast_free(ast);
 
@@ -508,37 +552,64 @@ void *hd_compile_func(const char *source, const char *func_name) {
      * for 0 bytes -> NULL and returned NULL for every requested function.
      * Return the already-exec'd func_ptr for the named function. */
     if (target_name[0]) {
-        /* Every body now has an address: fill in the forward calls that could
-         * not be encoded while their target was still being compiled. */
+        if (narrow) {
+            /* Single exec = gen.code ([init at init_start]) + gen.data ([g]),
+             * fully patched; stub entry [call init; call main; ret].
+             * ast was freed pre-loop (globals codegend before the function
+             * loop so main's ref to g is correct). */
+            void *single = jit_alloc_exec(gen.code_size + gen.data_size);
+            if (!single) { free(gen.code); free(gen.data); return NULL; }
+            memcpy(single, gen.code, gen.code_size);
+            if (gen.data_size) memcpy((uint8_t *)single + gen.code_size, gen.data, gen.data_size);
+            uint8_t *data_base = (uint8_t *)single + gen.code_size;
+            for (int i = 0; i < gen.n_global_patches; i++) {
+                size_t pp = gen.global_patches[i].code_patch_pos;
+                *(int32_t *)((uint8_t *)single + pp) =
+                    (int32_t)(gen.code_size + gen.global_patches[i].global_offset - pp - 4);
+            }
+            for (int i = 0; i < gen.n_call_patches; i++) {
+                size_t pp = gen.call_patches[i].code_patch_pos;
+                void *fn = gen.call_patches[i].fn_ptr;
+                *(int32_t *)((uint8_t *)single + pp) =
+                    (int32_t)((uint8_t *)fn - ((uint8_t *)single + pp + 4));
+            }
+            for (int f = 0; f < gen.n_functions; f++)
+                for (int gp = 0; gp < gen.functions[f].n_global_patches; gp++) {
+                    uint8_t *fe = (uint8_t *)gen.functions[f].func_ptr;
+                    if (!fe) continue;
+                    size_t pp = gen.functions[f].global_patches[gp].code_patch_pos;
+                    int32_t d = (int32_t)((data_base + gen.functions[f].global_patches[gp].global_offset) - (fe + pp + 4));
+                    *(int32_t *)(fe + pp) = d;
+                }
+            hd_patch_forward_calls(&gen, single);
+            size_t stub_size = 14;
+            void *stub = jit_alloc_exec(stub_size);
+            if (!stub) { free(gen.code); free(gen.data); return NULL; }
+            uint8_t *s = (uint8_t *)stub;
+            s[0] = 0xE8; /* call rel32 -> init */
+            int32_t d1 = (int32_t)((uint8_t *)single + init_start - (s + 1 + 4));
+            memcpy(s + 1, &d1, 4);
+            s[5] = 0xE8; /* call rel32 -> main func_ptr */
+            int32_t d2 = 0;
+            for (int f = 0; f < gen.n_functions; f++)
+                if (gen.functions[f].func_ptr && !strcmp(gen.functions[f].name, target_name)) {
+                    d2 = (int32_t)((uint8_t *)gen.functions[f].func_ptr - (s + 6 + 4));
+                    break;
+                }
+            memcpy(s + 6, &d2, 4);
+            s[10] = 0xC3; /* ret */
+            free(gen.code); free(gen.data);
+            return stub;
+        }
+        /* Default per-function path (clean base): patch fwd_calls (owner-based,
+         * into each func_ptr) and return the target's func_ptr. */
         hd_patch_forward_calls(&gen, NULL);
-        if (getenv("HOLYD_DEBUG_FUNCS")) {
-            fprintf(stderr, "[funcs] n=%d nfwd=%d\n", gen.n_functions, gen.n_fwd_calls);
-            for (int i = 0; i < gen.n_functions; i++)
-                fprintf(stderr, "  [%d] %-12s ptr=%p size=%zu\n", i, gen.functions[i].name,
-                        gen.functions[i].func_ptr, gen.functions[i].code_size);
-            for (int i = 0; i < gen.n_fwd_calls; i++)
-                fprintf(stderr, "  fwd %-12s imm=%zu owner=%d\n", gen.fwd_calls[i].name,
-                        gen.fwd_calls[i].imm_pos, gen.fwd_calls[i].owner);
-            /* Dump each body so a crashing call site can be disassembled. */
-            for (int i = 0; i < gen.n_functions; i++) {
-                if (!gen.functions[i].func_ptr || !gen.functions[i].code_size) continue;
-                char path[128];
-                snprintf(path, sizeof path, "func_%d_%s.bin", i, gen.functions[i].name);
-                FILE *df = fopen(path, "wb");
-                if (df) { fwrite(gen.functions[i].func_ptr, 1, gen.functions[i].code_size, df); fclose(df); }
-            }
-        }
         for (int i = 0; i < gen.n_functions; i++) {
-            if (gen.functions[i].func_ptr &&
-                strcmp(gen.functions[i].name, target_name) == 0) {
-                free(gen.code);
-                free(gen.data);
-                return gen.functions[i].func_ptr;
+            if (gen.functions[i].func_ptr && !strcmp(gen.functions[i].name, target_name)) {
+                free(gen.code); free(gen.data); return gen.functions[i].func_ptr;
             }
         }
-        free(gen.code);
-        free(gen.data);
-        return NULL;
+        free(gen.code); free(gen.data); return NULL;
     }
     /* No func_name: fall back to the first compiled function. */
     for (int i = 0; i < gen.n_functions; i++) {

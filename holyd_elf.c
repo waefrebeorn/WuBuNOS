@@ -118,8 +118,8 @@ static void build_phdr(uint8_t *buf, uint64_t filesz) {
 static const uint8_t trampoline_template[HD_ELF_TRAMPOLINE_SIZE] = {
     0xe8, 0x00, 0x00, 0x00, 0x00,   /* call rel32 -> main (patched below) */
     0x48, 0x89, 0xc7,               /* mov rdi, rax */
-    0xb8, 0x3c, 0x00, 0x00, 0x00,   /* mov eax, 60  (__NR_exit) */
-    0x0f, 0x05,                     /* syscall */
+    0xc3,                           /* ret  -- return RAX=main's result to the runner */
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90,  /* 6 nops fill to 15-byte trampoline */
     /* write(2) stub at HD_ELF_WRITE_STUB_VA: mov eax,1; syscall; ret */
     0xb8, 0x01, 0x00, 0x00, 0x00,
     0x0f, 0x05,

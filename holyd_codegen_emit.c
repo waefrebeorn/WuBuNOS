@@ -101,6 +101,27 @@ int hd_note_forward_call(HDGen *gen, const char *name) {
     return 1;
 }
 
+int hd_note_forward_value(HDGen *gen, const char *name) {
+    if (!gen || !name || !name[0]) return 0;
+    /* Always note a fwd_value for a function-as-value; the patch after the
+     * loop resolves the target (last non-NULL = final body). Do NOT bail
+     * when the callee isn't codegend/pending yet (forward fn, no prototype). */
+    if (gen->n_fwd_values >= 64) return 0;
+    emit_mov_rax_imm64(gen, 0);
+    size_t imm_pos = gen->code_size - 8;
+    int k = gen->n_fwd_values++;
+    strncpy(gen->fwd_values[k].name, name, HD_MAX_IDENT_LEN - 1);
+    gen->fwd_values[k].name[HD_MAX_IDENT_LEN - 1] = '\0';
+    gen->fwd_values[k].imm_pos = imm_pos;
+    /* Owner = the function currently being codegend (so the patch lands in
+     * that function's exec buffer), or -1 for a module/global init (patch
+     * into the single exec). Previously always patched into main_exec, so a
+     * function-as-value in a per-function buffer (e.g. a local
+     * `fn g=(fn)f` to a forward-declared function) was never patched. */
+    gen->fwd_values[k].owner = (gen->current_fn_index >= 0) ? gen->current_fn_index : -1;
+    return 1;
+}
+
 int hd_patch_forward_calls(HDGen *gen, void *main_exec) {
     int patched = 0;
     if (!gen) return 0;
@@ -121,6 +142,24 @@ int hd_patch_forward_calls(HDGen *gen, void *main_exec) {
             }
         if (!target) continue;
         memcpy(base + gen->fwd_calls[i].imm_pos, &target, sizeof(void *));
+        patched++;
+    }
+    /* Deferred function-as-value slots (global initializers that referenced a
+     * helper before its body was codegen'd). Patched in the module buffer. */
+    for (int i = 0; i < gen->n_fwd_values; i++) {
+        void *target = NULL;
+        for (int f = 0; f < gen->n_functions; f++)
+            if (strcmp(gen->functions[f].name, gen->fwd_values[i].name) == 0 &&
+                gen->functions[f].func_ptr)
+                target = gen->functions[f].func_ptr;  /* last = final body, not a prototype placeholder */
+        if (!target) continue;
+        uint8_t *dst;
+        if (gen->fwd_values[i].owner >= 0 && gen->fwd_values[i].owner < gen->n_functions)
+            dst = (uint8_t *)gen->functions[gen->fwd_values[i].owner].func_ptr;
+        else
+            dst = (uint8_t *)main_exec;
+        if (!dst) continue; /* module fwd_value with no single-exec buffer to patch into */
+        memcpy(dst + gen->fwd_values[i].imm_pos, &target, sizeof(void *));
         patched++;
     }
     return patched;

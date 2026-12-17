@@ -429,6 +429,7 @@ struct HDGen {
      * this, fib(n-1) inside fib() traps as unresolved (fib isn't registered
      * in gen->functions until the body is finished). */
     char current_function[HD_MAX_IDENT_LEN];
+    int current_fn_index;  /* index of function being codegend, or -1 for module scope */
     size_t self_call_patches[32];
     int n_self_call_patches;
     /* Function call patches: when top-level code calls a JIT'd function,
@@ -446,6 +447,13 @@ struct HDGen {
      * HolyC program crashed at run time. */
     struct { size_t imm_pos; char name[HD_MAX_IDENT_LEN]; int owner; } fwd_calls[64];
     int n_fwd_calls;
+    /* Deferred patches for a function referenced as a VALUE (not called) in a
+     * global initializer before its body is codegen'd (ELF link mode generates
+     * main first, whose prologue emits the inits, so a helper's func_ptr is
+     * not yet set -> the old code emitted 0). Emits `mov rax,0` + records the
+     * imm64 slot; patched after every function has an address. */
+    struct { size_t imm_pos; char name[HD_MAX_IDENT_LEN]; int owner; } fwd_values[64];
+    int n_fwd_values;
     /* Names of functions declared in the compilation unit but not yet
      * compiled. Kept OUT of gen->functions on purpose: pre-registering empty
      * entries there crashed the compiler inside the C runtime for any source
